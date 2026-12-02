@@ -1,0 +1,3 @@
+# EXAMPLE ONLY. This file is not installed into /etc/cron.d automatically.
+# Copy only after completing the V43 runbook and testing the exact host paths.
+*/5 * * * * root /bin/sh /opt/w2cpay/deploy/discovery/monitor-production-activation.sh /etc/w2cpay/database-activation-verifier.service.conf /etc/w2cpay/production-activation.env

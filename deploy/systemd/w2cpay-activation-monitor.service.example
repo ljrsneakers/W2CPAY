@@ -1,0 +1,18 @@
+[Unit]
+Description=W2C Pay production discovery activation monitor
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/w2cpay
+ExecStart=/bin/sh /opt/w2cpay/deploy/discovery/monitor-production-activation.sh /etc/w2cpay/database-activation-verifier.service.conf /etc/w2cpay/production-activation.env
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/docker.sock
+
+# Example only. This unit is not installed or enabled automatically.

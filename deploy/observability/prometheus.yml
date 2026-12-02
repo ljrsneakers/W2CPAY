@@ -1,0 +1,54 @@
+# W2CPAY Prometheus 示例配置(草案 DRAFT)
+# =============================================================================
+# 为什么存在 / why
+#   把本目录的两个规则文件(录制 + 告警)与 Alertmanager 路由【串成一份可加载的
+#   Prometheus 配置】,让 owner 有一个可直接照抄/校准的起点,并让 CI 能用
+#   `promtool check config` 一次性校验「配置骨架 + rule_files 引用 + 抓取任务」是否自洽。
+#
+#   本文件为【示例/草案】:所有主机名均为【占位符】,不含任何真实端点 / URL / token /
+#   密钥 —— 本项目是非托管支付后端,严禁在仓库内写入真实抓取/告警目标。owner 部署时
+#   须把占位主机替换为真实服务发现或静态目标(见每处 〈占位符〉/〈TODO 校准〉)。
+#
+#   校验:tests/ci/prom-config-check.sh(promtool check config)。规则文件本身的
+#   静态校验与单元测试见 tests/ci/promtool-check.sh。
+#   缩进一律用空格,禁用制表符(Tab)。
+# =============================================================================
+global:
+  # scrape_interval:采集周期。〈TODO 校准〉按目标数量与存储成本调整。
+  scrape_interval: 15s
+  # evaluation_interval:规则求值周期。刻意与 w2cpay-recording.rules.yml 里
+  # `interval: 30s` 对齐 —— 录制规则每 30s 产出一个样本,全局求值周期不应比它更粗。
+  # 〈TODO 校准〉。
+  evaluation_interval: 30s
+
+# rule_files:引用本目录的两个规则文件。
+#   路径解析说明(已用 promtool v2.54.1 实测):`promtool check config` 把 rule_files
+#   按【配置文件所在目录】解析,而非当前工作目录。tests/ci/prom-config-check.sh 以
+#   工作目录 = deploy/observability 调用 checker,故此处用【裸文件名】即可让两份规则
+#   文件被正确定位并一并校验(check config 会打印它找到的规则文件)。
+rule_files:
+  - w2cpay-recording.rules.yml
+  - w2cpay-alerts.rules.yml
+
+# alerting:把告警发往 Alertmanager。路由/抑制在 deploy/observability/alertmanager.yml。
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            # 〈占位符,owner 接真实 Alertmanager〉。默认端口 9093。
+            - 'alertmanager:9093'
+
+scrape_configs:
+  # job_name 【必须】等于告警规则里 up{job="w2cpay-api"} 与
+  # go_goroutines{job="w2cpay-api"} 的 job 值 —— 否则那两条告警永远匹配不到序列。
+  - job_name: w2cpay-api
+    # 指标暴露在 API 同端口的 /metrics(仅内网可达)。
+    metrics_path: /metrics
+    static_configs:
+      # 〈占位符,owner 接真实 API 实例地址/服务发现〉。API 默认监听 8080。
+      - targets:
+          - 'w2cpay-api:8080'
+    # 多实例示例(取消注释并按需扩展;或改用 *_sd_configs 服务发现):
+    #   - targets:
+    #       - 'w2cpay-api-1:8080'
+    #       - 'w2cpay-api-2:8080'

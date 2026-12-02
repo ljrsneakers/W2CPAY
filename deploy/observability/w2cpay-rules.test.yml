@@ -1,0 +1,144 @@
+# W2CPAY Prometheus 规则单元测试(promtool test rules)
+# =============================================================================
+# 被测对象 = 本目录两个 *.rules.yml(录制 + 告警),逐字引用其 record:/alert: 名与
+# 表达式。rule_files 用「裸文件名」:promtool 把 test 文件里的 rule_files 解析为
+# 相对于「本测试文件所在目录」的路径(即 deploy/observability/)。
+#
+# 校验方式(与 tests/ci/promtool-check.sh 同风格,pinned 容器):
+#   MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' docker run --rm --entrypoint promtool \
+#     -v "$(cygpath -am /c/Users/77986/Desktop/W2CPAY):/src" prom/prometheus:v2.54.1 \
+#     test rules /src/deploy/observability/w2cpay-rules.test.yml
+#
+# 覆盖的不变量:
+#   1. p95 录制正确性(直方图分位插值落在预期桶内)
+#   2. 5xx 比率除零守卫(clamp_min):零流量 => 0 而非 NaN
+#   3. 5xx 比率正例(已知占比)
+#   4. W2cpayApiTargetDown 告警:过 for:2m 触发 / up=1 静默
+#   5. W2cpayApiHighErrorRate 告警:比率超 5% 过 for:5m 触发 / 低于阈值静默
+# =============================================================================
+rule_files:
+  - w2cpay-recording.rules.yml
+  - w2cpay-alerts.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ---------------------------------------------------------------------------
+  # 1) 录制 p95:histogram_quantile(0.95, sum by(route,le)(rate(bucket[5m])))
+  #
+  # 单 route,累积桶(rate 比率决定分位,公共缩放因子 C 在插值中相消):
+  #   le<=0.5 速率占比 9,le<=1 占比 10,+Inf 占比 10。
+  #   rank = 0.95*10 = 9.5,落在 (0.5, 1] 桶;countBelow=9,count=10
+  #   p95 = 0.5 + (1-0.5)*(9.5-9)/(10-9) = 0.5 + 0.5*0.5 = 0.75
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'w2cpay_http_request_duration_seconds_bucket{route="/checkout", le="0.1"}'
+        values: '0+0x15'
+      - series: 'w2cpay_http_request_duration_seconds_bucket{route="/checkout", le="0.25"}'
+        values: '0+0x15'
+      - series: 'w2cpay_http_request_duration_seconds_bucket{route="/checkout", le="0.5"}'
+        values: '0+9x15'
+      - series: 'w2cpay_http_request_duration_seconds_bucket{route="/checkout", le="1"}'
+        values: '0+10x15'
+      - series: 'w2cpay_http_request_duration_seconds_bucket{route="/checkout", le="+Inf"}'
+        values: '0+10x15'
+    promql_expr_test:
+      - expr: 'job:w2cpay_http_request_duration_seconds:p95'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'job:w2cpay_http_request_duration_seconds:p95{route="/checkout"}'
+            value: 0.75
+
+  # ---------------------------------------------------------------------------
+  # 2) 5xx 比率除零守卫:零流量(平坦 counter => rate==0)。
+  #    分子 sum by(route)(rate(5xx))=0;分母 clamp_min(rate(total)=0, 1e-9)=1e-9
+  #    => 0/1e-9 = 0(证明 clamp_min 生效;若无守卫则 0/0=NaN)。
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      # 常量 counter,rate() 恒为 0,且分子/分母同 route,除法可对齐。
+      - series: 'w2cpay_http_requests_total{route="/idle", status="500"}'
+        values: '7+0x10'
+    promql_expr_test:
+      - expr: 'job:w2cpay_http_requests_5xx:ratio5m'
+        eval_time: 8m
+        exp_samples:
+          - labels: 'job:w2cpay_http_requests_5xx:ratio5m{route="/idle"}'
+            value: 0
+
+  # ---------------------------------------------------------------------------
+  # 3) 5xx 比率正例:200 每分 +75,500 每分 +25 => 5xx/total = 25/100 = 0.25。
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'w2cpay_http_requests_total{route="/pay", status="200"}'
+        values: '0+75x15'
+      - series: 'w2cpay_http_requests_total{route="/pay", status="500"}'
+        values: '0+25x15'
+    promql_expr_test:
+      - expr: 'job:w2cpay_http_requests_5xx:ratio5m'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'job:w2cpay_http_requests_5xx:ratio5m{route="/pay"}'
+            value: 0.25
+
+  # ---------------------------------------------------------------------------
+  # 4a) 告警 W2cpayApiTargetDown:up==0 持续超过 for:2m => 触发。
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'up{job="w2cpay-api", instance="i1"}'
+        values: '0+0x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: W2cpayApiTargetDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: w2cpay-api
+              instance: i1
+            exp_annotations:
+              summary: "W2CPAY API 抓取目标下线 (i1)"
+
+  # 4b) 静默:up==1 => 无告警。
+  - interval: 1m
+    input_series:
+      - series: 'up{job="w2cpay-api", instance="i1"}'
+        values: '1+0x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: W2cpayApiTargetDown
+        exp_alerts: []
+
+  # ---------------------------------------------------------------------------
+  # 5a) 告警 W2cpayApiHighErrorRate:比率经录制规则算出 = 10/(40+10) = 0.2 > 0.05,
+  #     持续超过 for:5m => 触发。
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'w2cpay_http_requests_total{route="/pay", status="200"}'
+        values: '0+40x20'
+      - series: 'w2cpay_http_requests_total{route="/pay", status="500"}'
+        values: '0+10x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: W2cpayApiHighErrorRate
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              route: /pay
+            exp_annotations:
+              summary: "route /pay 5xx 占比 20%"
+
+  # 5b) 静默:比率 = 1/(49+1) = 0.02 < 0.05 => 无告警。
+  - interval: 1m
+    input_series:
+      - series: 'w2cpay_http_requests_total{route="/pay", status="200"}'
+        values: '0+49x20'
+      - series: 'w2cpay_http_requests_total{route="/pay", status="500"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: W2cpayApiHighErrorRate
+        exp_alerts: []

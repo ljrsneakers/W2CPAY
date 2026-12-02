@@ -1,0 +1,13 @@
+BEGIN;
+DO $$BEGIN IF EXISTS(SELECT 1 FROM chain.chain_activation_provenance_candidates_v1) OR EXISTS(SELECT 1 FROM chain.chain_discovery_transaction_provenance_v1 WHERE activation_attestation_id IS NOT NULL) THEN RAISE EXCEPTION 'migration 44 rollback refused: activation provenance exists';END IF;END$$;
+SET ROLE w2cpay_table_owner;
+DROP TRIGGER bind_live_promotion_activation ON chain.chain_discovery_promotions_v1;
+DROP TRIGGER bind_live_activation_provenance ON chain.chain_discovery_transaction_provenance_v1;
+DROP FUNCTION chain.bind_live_promotion_activation_v1();DROP FUNCTION chain.bind_live_activation_provenance_v1();
+DROP TRIGGER activation_candidate_no_truncate ON chain.chain_activation_provenance_candidates_v1;
+DROP TRIGGER activation_candidate_immutable ON chain.chain_activation_provenance_candidates_v1;
+DROP TABLE chain.chain_activation_provenance_candidates_v1;
+DROP FUNCTION chain.guard_activation_provenance_candidate_v1();
+ALTER TABLE chain.chain_discovery_transaction_provenance_v1 DROP CONSTRAINT ck_activation_attribution_exact,DROP COLUMN activation_attribution,DROP COLUMN activation_attestation_id;
+ALTER TABLE chain.chain_discovery_promotions_v1 DROP COLUMN activation_attestation_id;
+RESET ROLE;COMMIT;

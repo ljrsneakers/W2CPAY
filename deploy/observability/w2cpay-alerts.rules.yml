@@ -1,0 +1,60 @@
+# W2CPAY Prometheus 告警规则(alerting rules)
+# =============================================================================
+# 依赖 w2cpay-recording.rules.yml 的录制规则(job:... 系列)。
+#
+# 状态:草案。所有阈值为占位符,须按基线流量实测后校准 —— 见每条的 〈TODO 校准〉。
+# 建议先只接录制规则 + 仪表盘观察一到两周基线,再定死阈值并启用告警,避免首日风暴。
+# job 标签(w2cpay-api)须与实际 scrape_config 的 job_name 一致。
+# 校验:tests/ci/promtool-check.sh。完整说明见本目录 README.md。
+# =============================================================================
+groups:
+  - name: w2cpay-api-alerts
+    rules:
+      - alert: W2cpayApiTargetDown
+        expr: up{job="w2cpay-api"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "W2CPAY API 抓取目标下线 ({{ $labels.instance }})"
+      - alert: W2cpayApiHighLatencyP95
+        expr: job:w2cpay_http_request_duration_seconds:p95 > 0.75   # 〈TODO 校准〉秒
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "route {{ $labels.route }} p95 时延 {{ $value | humanizeDuration }} 超阈"
+      - alert: W2cpayApiHighErrorRate
+        expr: job:w2cpay_http_requests_5xx:ratio5m > 0.05           # 〈TODO 校准〉5%
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "route {{ $labels.route }} 5xx 占比 {{ $value | humanizePercentage }}"
+      - alert: W2cpayPgxpoolNearExhaustion
+        expr: job:w2cpay_pgxpool_saturation:ratio > 0.90            # 〈TODO 校准〉
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "池 {{ $labels.pool }} 占用率 {{ $value | humanizePercentage }} 接近上限"
+      - alert: W2cpayPgxpoolEmptyAcquire
+        expr: job:w2cpay_pgxpool_empty_acquire:rate5m > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "池 {{ $labels.pool }} 出现空池等待获取(饱和领先信号)"
+      - alert: W2cpayApiHighInFlight
+        expr: w2cpay_http_requests_in_flight > 200                  # 〈TODO 校准〉
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "并发在途请求 {{ $value }} 持续高位"
+      - alert: W2cpayApiGoroutineLeak
+        expr: go_goroutines{job="w2cpay-api"} > 2000               # 〈TODO 校准〉
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "goroutine 数 {{ $value }} 疑似泄漏"
+      - alert: W2cpayPgxpoolCanceledAcquire
+        expr: job:w2cpay_pgxpool_canceled_acquire:rate5m > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "池 {{ $labels.pool }} 连接获取被取消(上游超时/断连,饱和滞后信号)"

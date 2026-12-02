@@ -1,0 +1,17 @@
+[Unit]
+Description=W2C Pay Schema 56 candidate root host-agent socket
+
+[Socket]
+ListenStream=/run/w2cpay/schema56-controller-host-agent.sock
+FileDescriptorName=schema56-host-agent
+SocketUser=root
+# This example group must contain the controller account whose exact non-root
+# UID is pinned as controller_uid in the protected manifest.
+SocketGroup=w2cpay-schema56-controller
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes
+Service=w2cpay-schema56-host-agent-candidate.service
+
+# Example only. This unit has no install section and is not enabled
+# automatically.

@@ -1,0 +1,107 @@
+# W2CPAY 分位/请求速率录制规则的 promtool 覆盖测试(promtool test rules)
+# =============================================================================
+# 补齐审计发现的覆盖缺口:w2cpay-recording.rules.yml 中的三条录制规则此前
+# 「无任何 promtool 断言」(既有 w2cpay-rules.test.yml 仅测了 p95):
+#   - job:w2cpay_http_request_duration_seconds:p50
+#   - job:w2cpay_http_request_duration_seconds:p99
+#   - job:w2cpay_http_requests:rate5m
+# 本文件为这三条规则提供专属单元测试,逐字引用其 record: 名与表达式。
+# rule_files 用「裸文件名」:promtool 解析为相对于「本测试文件所在目录」的路径
+# (即 deploy/observability/)。仅引用录制规则文件(不测告警,故不引 alerts)。
+#
+# 运行(pinned 容器,与 tests/ci/promtool-check.sh 同风格):
+#   MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' docker run --rm \
+#     --entrypoint promtool \
+#     -v "$(cygpath -am /c/Users/77986/Desktop/W2CPAY):/src" \
+#     prom/prometheus:v2.54.1 test rules \
+#     /src/deploy/observability/w2cpay-quantile-coverage.test.yml
+#
+# 设计原则 —— 「干净边界、无插值 ULP 风险」:
+#   histogram_quantile 只依赖各桶 rate 的「比率」(公共缩放因子 C 在插值中相消),
+#   故 rate() 的外推系数对分位结果不产生影响。刻意选取累积桶计数,使目标 rank
+#   恰好落在某个桶「上界」上(rank == 该桶累计计数),此时线性插值退化为
+#   bucketStart + (bucketEnd-bucketStart)*(rank'/count') 且 rank'==count' => 返回
+#   bucketEnd 本身(整数边界值,float64 精确可表示),从而 exp_samples 可用零容差
+#   的精确浮点断言,不受插值末位误差影响。
+#
+# 覆盖的不变量:
+#   1. p50 落在桶上界 le=0.5(rank 50/100 恰满足于 le=0.5)=> 精确 0.5;
+#      p99 落在桶上界 le=1.0(rank 99/100 恰满足于 le=1.0)=> 精确 1.0。
+#      同块内加第二 route(/checkout)证明 sum by (route, le) 保持 route 隔离
+#      (其分布更慢:p50 精确落 1.0,与 /pay 的 0.5 明显区分)。
+#   2. requests:rate5m = sum by (route)(rate(total[5m])):+60/min = +1/s。
+# =============================================================================
+rule_files:
+  - w2cpay-recording.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ---------------------------------------------------------------------------
+  # 1) p50 + p99 —— 干净桶边界,无插值 ULP 风险。
+  #
+  #    route="/pay" 累积桶(rate 保比率):
+  #      le<=0.5 计 50,le<=1.0 计 99,+Inf 计 100(总观测=100)。
+  #      p50: rank = 0.50*100 = 50;首个累计>=50 的桶是 le=0.5(b=0)。
+  #           b==0 且 upperBound>0 => 0 + (0.5-0)*(50/50) = 0.5  (精确落上界)
+  #      p99: rank = 0.99*100 = 99;首个累计>=99 的桶是 le=1.0(b=1)。
+  #           => 0.5 + (1.0-0.5)*((99-50)/(99-50)) = 0.5 + 0.5*1 = 1.0  (精确落上界)
+  #
+  #    route="/checkout" 累积桶(更慢的分布,证明 route 隔离):
+  #      le<=0.5 计 20,le<=1.0 计 50,+Inf 计 100(总观测=100)。
+  #      p50: rank = 50;le=0.5 计 20<50,le=1.0 计 50>=50(b=1)。
+  #           => 0.5 + (1.0-0.5)*((50-20)/(50-20)) = 0.5 + 0.5*1 = 1.0  (精确落上界)
+  #      p99: rank = 99;仅 +Inf(计 100)满足 => 落末桶,返回前一桶上界 = 1.0。
+  #
+  #    断言列出「全部」返回序列(promtool 要求 exp_samples 完备),两 route 各一条。
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      # route="/pay":50 / 99 / 100
+      - series: 'w2cpay_http_request_duration_seconds_bucket{route="/pay", le="0.5"}'
+        values: '0+50x15'
+      - series: 'w2cpay_http_request_duration_seconds_bucket{route="/pay", le="1.0"}'
+        values: '0+99x15'
+      - series: 'w2cpay_http_request_duration_seconds_bucket{route="/pay", le="+Inf"}'
+        values: '0+100x15'
+      # route="/checkout":20 / 50 / 100(证明 sum by (route, le) 隔离)
+      - series: 'w2cpay_http_request_duration_seconds_bucket{route="/checkout", le="0.5"}'
+        values: '0+20x15'
+      - series: 'w2cpay_http_request_duration_seconds_bucket{route="/checkout", le="1.0"}'
+        values: '0+50x15'
+      - series: 'w2cpay_http_request_duration_seconds_bucket{route="/checkout", le="+Inf"}'
+        values: '0+100x15'
+    promql_expr_test:
+      # p50:两 route 明显区分(0.5 vs 1.0),证明 route 未被混算。
+      - expr: 'job:w2cpay_http_request_duration_seconds:p50'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'job:w2cpay_http_request_duration_seconds:p50{route="/pay"}'
+            value: 0.5
+          - labels: 'job:w2cpay_http_request_duration_seconds:p50{route="/checkout"}'
+            value: 1.0
+      # p99:两 route 均精确落 1.0(各自的 rank 落在 le=1.0 上界 / 末桶前一上界)。
+      - expr: 'job:w2cpay_http_request_duration_seconds:p99'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'job:w2cpay_http_request_duration_seconds:p99{route="/pay"}'
+            value: 1.0
+          - labels: 'job:w2cpay_http_request_duration_seconds:p99{route="/checkout"}'
+            value: 1.0
+
+  # ---------------------------------------------------------------------------
+  # 2) requests:rate5m = sum by (route)(rate(w2cpay_http_requests_total[5m]))。
+  #    单 route="/pay",status="200",+60/min。eval 10m 窗口 (5m,10m]:
+  #    delta=300 计数 / 300s = 1/s;rate 外推恰好补齐到整窗 => 精确 1。
+  #    (durationToStart=60s < 阈值 66s,外推到整窗,factor=300/240,240*factor/300=1)
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'w2cpay_http_requests_total{route="/pay", status="200"}'
+        values: '0+60x10'
+    promql_expr_test:
+      - expr: 'job:w2cpay_http_requests:rate5m'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'job:w2cpay_http_requests:rate5m{route="/pay"}'
+            value: 1

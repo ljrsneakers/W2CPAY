@@ -1,0 +1,65 @@
+# W2CPAY 平均时延录制规则的 promtool 覆盖测试(promtool test rules)
+# =============================================================================
+# 被测对象 = w2cpay-recording.rules.yml 中新增的第 10 条录制规则:
+#   - job:w2cpay_http_request_duration_seconds:mean5m
+#       = sum by (route)(rate(_sum[5m])) / clamp_min(sum by (route)(rate(_count[5m])), 1e-9)
+# 本文件为该规则提供专属单元测试,逐字引用其 record: 名与表达式。
+# rule_files 用「裸文件名」:promtool 解析为相对于「本测试文件所在目录」的路径
+# (即 deploy/observability/)。仅引用录制规则文件(不测告警,故不引 alerts)。
+#
+# 运行(pinned 容器,工作目录设在 observability 目录以相对加载 rule_files):
+#   MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' docker run --rm \
+#     --entrypoint promtool -w /o \
+#     -v "$(cygpath -am /c/Users/77986/Desktop/W2CPAY/deploy/observability):/o" \
+#     prom/prometheus:v2.54.1 test rules /o/w2cpay-mean-latency.test.yml
+#
+# 设计原则 —— 「外推因子相消,零容差精确断言」:
+#   mean = rate(_sum[5m]) / rate(_count[5m])。同一 eval_time、同一 [5m] 窗口、
+#   _sum 与 _count 序列的时间戳与覆盖完全一致,故 rate() 的外推系数 C 对二者相同,
+#   在比值中相消 => 结果只取决于「每分钟增量之比」,与 T 线分位测试「因子相消」同理。
+#   因而 exp_samples 可用零容差的精确浮点断言,不受外推末位误差影响。
+#
+# 覆盖的不变量:
+#   1. 正常 route(/pay):_sum +30/min、_count +60/min => mean = 30/60 = 0.5(精确)。
+#      (rate(_sum)=30*C/min、rate(_count)=60*C/min,C 相消 => 恒 0.5)
+#   2. 零流量 route(/idle):_sum 与 _count 均平坦(rate==0)=> 分母被 clamp_min 到
+#      1e-9、分子 0 => mean = 0(证明零除守卫产出 0 而非 NaN,与 5xx 零分子同哲学)。
+#   同块内两 route 并存,顺带证明 sum by (route) 保持 route 隔离(0.5 vs 0)。
+# =============================================================================
+rule_files:
+  - w2cpay-recording.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ---------------------------------------------------------------------------
+  # 1) 正常 route="/pay":_sum=0+30x10、_count=0+60x10。
+  #    eval 10m、窗口 (5m,10m]:_sum 与 _count 时间戳/覆盖一致 => 外推因子 C 相消。
+  #    mean = rate(_sum)/rate(_count) = (30*C)/(60*C) = 30/60 = 0.5(float64 精确)。
+  #
+  # 2) 零流量 route="/idle":_sum=100x10、_count=100x10(平坦 counter,rate==0)。
+  #    分子 sum by(route)(rate(_sum))=0;分母 clamp_min(rate(_count)=0, 1e-9)=1e-9
+  #    => 0/1e-9 = 0(证明 clamp_min 生效;若无守卫则 0/0=NaN)。
+  #
+  #    断言列出「全部」返回序列(promtool 要求 exp_samples 完备),两 route 各一条。
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      # route="/pay":每分钟 _sum +30、_count +60 => 均值 0.5。
+      - series: 'w2cpay_http_request_duration_seconds_sum{route="/pay"}'
+        values: '0+30x10'
+      - series: 'w2cpay_http_request_duration_seconds_count{route="/pay"}'
+        values: '0+60x10'
+      # route="/idle":平坦 counter,rate==0 => 触发 clamp_min 零除守卫。
+      - series: 'w2cpay_http_request_duration_seconds_sum{route="/idle"}'
+        values: '100x10'
+      - series: 'w2cpay_http_request_duration_seconds_count{route="/idle"}'
+        values: '100x10'
+    promql_expr_test:
+      - expr: 'job:w2cpay_http_request_duration_seconds:mean5m'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'job:w2cpay_http_request_duration_seconds:mean5m{route="/pay"}'
+            value: 0.5
+          - labels: 'job:w2cpay_http_request_duration_seconds:mean5m{route="/idle"}'
+            value: 0

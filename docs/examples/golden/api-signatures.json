@@ -1,0 +1,12 @@
+{
+  "algorithm": "HMAC-SHA256",
+  "secret_utf8": "0123456789abcdef0123456789abcdef",
+  "method": "POST",
+  "raw_request_target": "/api/v1/payment-intents",
+  "timestamp": "1785232800",
+  "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "raw_body_utf8": "{\"order_id\":\"ORDER-1001\",\"pricing\":{\"currency\":\"BTC\",\"amount\":\"0.00125\"},\"payment_method\":{\"network\":\"TRON\",\"asset\":\"USDT\"}}",
+  "body_sha256": "6516ae4601d23a807522cb8857e2fc3d9ec316e4a13c7c1addaca25914555137",
+  "signing_string_utf8": "POST\n/api/v1/payment-intents\n1785232800\nAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\n6516ae4601d23a807522cb8857e2fc3d9ec316e4a13c7c1addaca25914555137",
+  "signature": "v1=931e4dca48fe214f4d068c511ee54103d77571e7bed70c11bf12b954216f9b76"
+}

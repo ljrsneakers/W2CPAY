@@ -1,0 +1,66 @@
+# W2CPAY Alertmanager 路由/抑制配置(草案 DRAFT)
+# =============================================================================
+# 为什么存在 / why
+#   deploy/observability/w2cpay-alerts.rules.yml 定义了 8 条告警;本文件不重复定义
+#   告警,只负责【路由】(按 severity 分流到接收器)与【抑制】(inhibit —— 压掉由
+#   同一根因派生的下游症状噪声)。抑制规则是本配置的真正价值所在。
+#
+#   接收器(receiver)一律为【名称占位符】,不含任何集成 / URL / token / 密钥 ——
+#   本项目是非托管支付后端,严禁在仓库内写入真实 webhook / PagerDuty / Slack 端点。
+#   由 owner 在部署侧接入真实 *_configs。
+#
+#   本配置为草案:所有时间窗口均为占位符,须按值班节奏与基线告警量校准 —— 见每处
+#   〈TODO 校准〉。校验:tests/ci/amtool-check.sh(amtool check-config)。
+#   语法采用 Alertmanager ≥0.22 的 *_matchers 列表形式(非弃用的 *_match 映射)。
+# =============================================================================
+global:
+  # 告警 resolved 后仍无更新则视为清除的等待窗口(全局默认)。
+  resolve_timeout: 5m   # 〈TODO 校准〉
+
+route:
+  receiver: default              # 兜底接收器(占位符)
+  group_by: [alertname, job]     # 同 alertname + 同 job 聚成一组,压制刷屏
+  group_wait: 30s                # 〈TODO 校准〉首次成组前的缓冲
+  group_interval: 5m             # 〈TODO 校准〉同组内新增告警的通知间隔
+  repeat_interval: 4h            # 〈TODO 校准〉未恢复告警的重复提醒间隔
+  routes:
+    # critical → 专用接收器 + 更短的重复间隔(值班需要更快地被再次提醒)。
+    - matchers:
+        - severity="critical"
+      receiver: critical
+      repeat_interval: 1h        # 〈TODO 校准〉critical 复提醒更频繁
+    # warning → 专用接收器 + 较长的重复间隔(降低告警疲劳)。
+    - matchers:
+        - severity="warning"
+      receiver: warning
+      repeat_interval: 6h        # 〈TODO 校准〉warning 复提醒更稀疏
+
+receivers:
+  # 以下三者均为【名称占位符】。一个仅有 name、不含任何 *_configs 的 receiver 是
+  # 合法的:匹配到它的告警会被静默丢弃(不外发),便于先跑通路由/抑制再接通知渠道。
+  # owner 在此接入真实 webhook_configs / pagerduty_configs / slack_configs ——
+  # 切勿在本仓库写入任何真实 URL / token / 密钥。
+  - name: default
+  - name: critical
+  - name: warning
+
+inhibit_rules:
+  # (a) 抓取目标下线时,压掉同一 (job, instance) 上的其余告警。
+  #     target 一旦 down,其 p95 时延 / 5xx 占比 / 在途请求 / goroutine 等都会随之
+  #     异常 —— 这些是宕机的【症状】而非独立故障;抑制它们可避免单次宕机引发告警风暴。
+  #     source(alertname=W2cpayApiTargetDown)与 target 的 alertname 天然不同;且
+  #     Alertmanager 内建自抑制保护(同时满足 source 与 target 者不会被抑制),
+  #     故 TargetDown 不会抑制其自身或其他实例的 TargetDown。
+  - source_matchers:
+      - alertname="W2cpayApiTargetDown"
+    target_matchers:
+      - severity=~"warning|critical"
+    equal: [job, instance]
+  # (b) 连接池接近耗尽是【根因】;空池等待获取 / 获取被取消是其【症状】。
+  #     同一 pool 上,NearExhaustion 触发时压掉 EmptyAcquire 与 CanceledAcquire,
+  #     只保留根因告警,减少同一饱和事件的重复噪声。
+  - source_matchers:
+      - alertname="W2cpayPgxpoolNearExhaustion"
+    target_matchers:
+      - alertname=~"W2cpayPgxpoolEmptyAcquire|W2cpayPgxpoolCanceledAcquire"
+    equal: [pool]

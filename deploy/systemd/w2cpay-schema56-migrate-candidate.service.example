@@ -1,0 +1,42 @@
+[Unit]
+Description=W2C Pay Schema 56 one-shot candidate migration
+Requires=w2cpay-schema56-migrate-candidate.socket
+After=network-online.target w2cpay-schema56-migrate-candidate.socket
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=w2cpay-schema56-migrator
+Group=w2cpay-schema56-migrator
+ExecStart=/usr/local/libexec/w2cpay-schema56-migrate-candidate
+Restart=no
+TimeoutStartSec=10min
+TimeoutStopSec=35s
+UMask=0077
+
+Environment=W2CPAY_SCHEMA56_MIGRATION_COMMAND_DATABASE_URL_FILE=/run/secrets/schema56_target_database_url
+Environment=W2CPAY_SCHEMA56_MIGRATION_COMMAND_APPROVAL_FILE=/run/secrets/schema56_migration_approval
+Environment=W2CPAY_SCHEMA56_MIGRATION_MANIFEST_FILE=/run/secrets/schema56_migration_manifest
+Environment=W2CPAY_SCHEMA56_EXTERNAL_AUTHORIZATION_RUNTIME_DATABASE_URL_FILE=/run/secrets/schema56_external_authorization_database_url
+Environment=W2CPAY_SCHEMA56_EXTERNAL_AUTHORIZATION_CONSUMER_PRINCIPAL_SHA256_FILE=/run/secrets/schema56_external_authorization_consumer_principal_sha256
+Environment=W2CPAY_SCHEMA56_EXTERNAL_AUTHORITY_SHA256_FILE=/run/secrets/schema56_external_authority_sha256
+Environment=W2CPAY_SCHEMA56_CONTROLLER_REMOTE_MANIFEST_FILE=/run/secrets/schema56_controller_remote_manifest
+Environment=W2CPAY_SCHEMA56_CONTROLLER_REMOTE_SERVER_CA_FILE=/run/secrets/schema56_controller_remote_server_ca
+Environment=W2CPAY_SCHEMA56_CONTROLLER_REMOTE_CLIENT_CERTIFICATE_FILE=/run/secrets/schema56_controller_remote_client_certificate
+Environment=W2CPAY_SCHEMA56_CONTROLLER_REMOTE_CLIENT_PRIVATE_KEY_FILE=/run/secrets/schema56_controller_remote_client_private_key
+Environment=W2CPAY_SCHEMA56_CONTROLLER_REMOTE_SERVER_LEAF_SPKI_SHA256_FILE=/run/secrets/schema56_controller_remote_server_leaf_spki_sha256
+
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadOnlyPaths=/run/secrets /app/migrations
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+# Example only. This one-shot unit has no install section and is not enabled
+# automatically. It does not alter ReleaseSchemaMax or register Schema 56.

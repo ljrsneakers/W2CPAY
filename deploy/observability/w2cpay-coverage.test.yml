@@ -1,0 +1,109 @@
+# W2CPAY 新增录制/告警规则的 promtool 覆盖测试(promtool test rules)
+# =============================================================================
+# 专门覆盖本轮新增的三条规则,逐字引用其 record:/alert: 名与表达式:
+#   - w2cpay-recording.rules.yml : job:w2cpay_http_requests_4xx:ratio5m
+#                                  job:w2cpay_pgxpool_canceled_acquire:rate5m
+#   - w2cpay-alerts.rules.yml    : W2cpayPgxpoolCanceledAcquire
+# rule_files 用「裸文件名」:promtool 解析为相对于「本测试文件所在目录」的路径
+# (即 deploy/observability/)。
+#
+# 运行(pinned 容器,与 tests/ci/promtool-check.sh 同风格):
+#   MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' docker run --rm \
+#     --entrypoint promtool \
+#     -v "$(cygpath -am /c/Users/77986/Desktop/W2CPAY):/src" \
+#     prom/prometheus:v2.54.1 test rules \
+#     /src/deploy/observability/w2cpay-coverage.test.yml
+#
+# 覆盖的不变量:
+#   1. 4xx 比率正例(已知占比 0.25)
+#   2. 4xx 比率零分子 + 除零守卫:有流量但无 4xx 增量 => 0 而非 NaN/缺失
+#   3. canceled_acquire 速率 = rate(..._total[5m])
+#   4. W2cpayPgxpoolCanceledAcquire 告警:rate>0 过 for:5m 触发 / 平坦池静默
+# =============================================================================
+rule_files:
+  - w2cpay-recording.rules.yml
+  - w2cpay-alerts.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ---------------------------------------------------------------------------
+  # 1) 4xx 比率正例:404 每分 +25,200 每分 +75 => 4xx/total = 25/100 = 0.25。
+  #    与 5xx 规则同构,验证 status=~"4.." 选择器与按 route 求和/相除正确。
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'w2cpay_http_requests_total{route="/pay", status="200"}'
+        values: '0+75x15'
+      - series: 'w2cpay_http_requests_total{route="/pay", status="404"}'
+        values: '0+25x15'
+    promql_expr_test:
+      - expr: 'job:w2cpay_http_requests_4xx:ratio5m'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'job:w2cpay_http_requests_4xx:ratio5m{route="/pay"}'
+            value: 0.25
+
+  # ---------------------------------------------------------------------------
+  # 2) 4xx 比率零分子 + 除零守卫:200 持续 +60/min(分母 rate=1>0),404 为
+  #    平坦 counter(rate=0,但该 4xx 序列存在 => 分子序列存在且值为 0)。
+  #    ratio = 0 / clamp_min(1, 1e-9) = 0/1 = 0(证明结果是 0 而非 NaN,也非缺失)。
+  #    注:promtool 下必须让至少一条 4xx 序列存在,分子向量才非空、除法才有输出;
+  #    平坦 404 counter 的 rate 恒为 0,等价于「无 4xx 增量」的语义。
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'w2cpay_http_requests_total{route="/only200", status="200"}'
+        values: '0+60x10'
+      - series: 'w2cpay_http_requests_total{route="/only200", status="404"}'
+        values: '5+0x10'
+    promql_expr_test:
+      - expr: 'job:w2cpay_http_requests_4xx:ratio5m'
+        eval_time: 8m
+        exp_samples:
+          - labels: 'job:w2cpay_http_requests_4xx:ratio5m{route="/only200"}'
+            value: 0
+
+  # ---------------------------------------------------------------------------
+  # 3) canceled_acquire 速率 = rate(..._total[5m]),保留 pool 标签(无 sum by)。
+  #    main 单调 +60/min => 300 增量/300s = 1/s;auth 平坦 => 0。
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'w2cpay_pgxpool_canceled_acquire_count_total{pool="main"}'
+        values: '0+60x10'
+      - series: 'w2cpay_pgxpool_canceled_acquire_count_total{pool="auth"}'
+        values: '100x10'
+    promql_expr_test:
+      - expr: 'job:w2cpay_pgxpool_canceled_acquire:rate5m'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'job:w2cpay_pgxpool_canceled_acquire:rate5m{pool="main"}'
+            value: 1
+          - labels: 'job:w2cpay_pgxpool_canceled_acquire:rate5m{pool="auth"}'
+            value: 0
+
+  # ---------------------------------------------------------------------------
+  # 4) 告警 W2cpayPgxpoolCanceledAcquire:rate>0 持过 for:5m 触发。
+  #    main 单调递增 => rate>0 持续 => 触发;auth 平坦 => rate=0 => 静默(未列出)。
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'w2cpay_pgxpool_canceled_acquire_count_total{pool="main"}'
+        values: '0+60x15'
+      - series: 'w2cpay_pgxpool_canceled_acquire_count_total{pool="auth"}'
+        values: '100x15'
+    alert_rule_test:
+      # for:5m 未满 => 仍在 pending,不计入 firing
+      - eval_time: 3m
+        alertname: W2cpayPgxpoolCanceledAcquire
+        exp_alerts: []
+      # 超过 for => 仅 main 触发;auth rate=0 静默(未列出=断言其不触发)
+      - eval_time: 10m
+        alertname: W2cpayPgxpoolCanceledAcquire
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              pool: main
+            exp_annotations:
+              summary: "池 main 连接获取被取消(上游超时/断连,饱和滞后信号)"

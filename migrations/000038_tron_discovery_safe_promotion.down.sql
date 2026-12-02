@@ -1,0 +1,18 @@
+BEGIN;
+DO $do$ BEGIN IF EXISTS(SELECT 1 FROM chain.chain_discovery_promotions_v1) OR EXISTS(SELECT 1 FROM chain.chain_discovery_transaction_provenance_v1) OR EXISTS(SELECT 1 FROM chain.blockchain_transactions WHERE discovery_contract_version=3) OR EXISTS(SELECT 1 FROM chain.chain_discovery_promoter_bindings_v1) THEN RAISE EXCEPTION 'migration 38 rollback refused: promotion state or identity exists'; END IF; END $do$;
+SET ROLE w2cpay_table_owner;
+DROP FUNCTION chain.commit_tron_discovery_promotion_v1(uuid,uuid,bigint);
+DROP FUNCTION chain.claim_tron_discovery_promotion_v1(uuid,integer);
+DROP FUNCTION chain.assert_discovery_promoter_identity_v1();
+DROP FUNCTION chain.parse_tron_discovery_timestamp_v3(text);
+DROP TRIGGER discovery_transaction_provenance_no_truncate ON chain.chain_discovery_transaction_provenance_v1;
+DROP TRIGGER discovery_transaction_provenance_immutable ON chain.chain_discovery_transaction_provenance_v1;
+DROP TRIGGER discovery_promoter_binding_no_truncate ON chain.chain_discovery_promoter_bindings_v1;
+DROP TRIGGER discovery_promoter_binding_immutable ON chain.chain_discovery_promoter_bindings_v1;
+DROP FUNCTION chain.reject_discovery_promotion_fact_mutation_v1();
+DROP TABLE chain.chain_discovery_transaction_provenance_v1;
+DROP TABLE chain.chain_discovery_promotions_v1;
+DROP TABLE chain.chain_discovery_promoter_bindings_v1;
+ALTER TABLE chain.blockchain_transactions DROP CONSTRAINT ck_blockchain_transaction_discovery_v3, DROP COLUMN canonical_evidence_digest_sha256, ADD CONSTRAINT ck_blockchain_transaction_discovery_v2 CHECK ((discovery_contract_version IS NULL AND discovery_provider_group_id IS NULL AND discovery_provider_group_config_version IS NULL AND discovery_provider_id IS NULL AND discovery_provider_config_version IS NULL AND discovery_endpoint_id IS NULL AND discovery_endpoint_config_version IS NULL AND discovery_event_fingerprint_sha256 IS NULL AND raw_response_digest_sha256 IS NULL AND last_seen_at IS NULL) OR (discovery_contract_version IN(1,2) AND discovery_provider_group_id IS NOT NULL AND discovery_provider_group_config_version>=1 AND discovery_provider_id IS NOT NULL AND discovery_provider_config_version>=1 AND discovery_endpoint_id IS NOT NULL AND discovery_endpoint_config_version>=1 AND octet_length(discovery_event_fingerprint_sha256)=32 AND octet_length(raw_response_digest_sha256)=32 AND last_seen_at>=first_seen_at));
+RESET ROLE;
+COMMIT;

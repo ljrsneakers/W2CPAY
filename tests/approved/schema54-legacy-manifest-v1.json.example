@@ -1,0 +1,63 @@
+{
+  "format": "w2cpay.schema54.external-approval",
+  "format_version": 1,
+  "approval_id": "appr_00000000000000000000000000000000",
+  "status": "EXAMPLE_NOT_APPROVED",
+  "schema_version": 54,
+  "schema_dirty": false,
+  "postgres": {
+    "server_version_num": 160014,
+    "image": "REPLACE_WITH_PINNED_IMAGE_REFERENCE",
+    "oci_index_digest": "REPLACE_WITH_SHA256_DIGEST",
+    "platform_manifest_digest": "REPLACE_WITH_SHA256_DIGEST",
+    "platform": { "os": "linux", "architecture": "REPLACE", "variant": null }
+  },
+  "inputs": {
+    "sql086_sha256": "REPLACE_WITH_64_LOWERCASE_HEX",
+    "migrations_001_054_collection_sha256": "REPLACE_WITH_64_LOWERCASE_HEX",
+    "migration_file_count": 54
+  },
+  "object_count_evidence": {
+    "abi_version": "schema54_object_count_evidence_v1",
+    "query_source_sha256": "REPLACE_WITH_64_LOWERCASE_HEX",
+    "member_identity_sha256": "REPLACE_WITH_64_LOWERCASE_HEX",
+    "evidence_sha256": "REPLACE_WITH_64_LOWERCASE_HEX"
+  },
+  "manifest": {
+    "manifest_version": "REPLACE_WITH_REVIEWED_VERSION",
+    "object_counts": {
+      "application_functions": 0,
+      "application_relations": 0,
+      "direct_trigger_bindings": 0,
+      "pgcrypto_extensions": 0,
+      "pgcrypto_required_overloads": 0
+    },
+    "digests": {
+      "M29_V1": { "catalog_sha256": "REPLACE", "acl_sha256": "REPLACE" },
+      "M52_STUB": { "catalog_sha256": "REPLACE", "acl_sha256": "REPLACE" },
+      "M29_M34_EXPLICIT_V1": { "catalog_sha256": "REPLACE" },
+      "AUTH_CLOSURE_V1": { "acl_sha256": "REPLACE" }
+    }
+  },
+  "generation": {
+    "source_commit": "REPLACE",
+    "worktree_clean": true,
+    "run_evidence": [
+      { "run_id": "REPLACE_RUN_1", "transcript_sha256": "REPLACE_WITH_64_LOWERCASE_HEX" },
+      { "run_id": "REPLACE_RUN_2", "transcript_sha256": "REPLACE_WITH_64_LOWERCASE_HEX" }
+    ],
+    "generated_at": "1970-01-01T00:00:00Z",
+    "approval_payload_sha256": "REPLACE_WITH_64_LOWERCASE_HEX"
+  },
+  "reviews": [
+    { "subject_id": "REVIEWER_A_IMMUTABLE_ID", "role": "SECURITY", "reviewed_at": "1970-01-01T00:00:00Z", "approval_payload_sha256": "REPLACE", "evidence_bundle_sha256": "REPLACE" },
+    { "subject_id": "REVIEWER_B_IMMUTABLE_ID", "role": "DATABASE", "reviewed_at": "1970-01-01T00:00:00Z", "approval_payload_sha256": "REPLACE", "evidence_bundle_sha256": "REPLACE" }
+  ],
+  "approval_signature": null,
+  "revocation_checkpoint": {
+    "sequence": 0,
+    "checkpoint_sha256": "REPLACE",
+    "transparency_log_root": "REPLACE",
+    "next_update": "1970-01-01T00:00:00Z"
+  }
+}

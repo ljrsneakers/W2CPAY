@@ -1,0 +1,52 @@
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+deploy/secrets/*
+!deploy/secrets/.gitignore
+!deploy/secrets/README.md
+deploy/discovery/attestations/*
+!deploy/discovery/attestations/README.md
+deploy/nginx/certs/*
+!deploy/nginx/certs/.gitignore
+!deploy/nginx/certs/README.md
+
+# Runtime state and backups
+backups/
+deploy/state/*
+!deploy/state/.gitignore
+
+# Go/build artifacts
+/api
+/worker
+/rate-ingestor
+/watcher
+/matcher
+/reconciler
+/migrate
+/w2cpayctl
+/bin/
+/dist/
+/coverage/
+*.test
+*.prof
+*.cover
+coverage.out
+
+# Web dependencies and output
+node_modules/
+web/*/node_modules/
+web/*/dist/
+
+# Logs, temporary files, and editor metadata
+*.log
+*.tmp
+*.swp
+*.swo
+.DS_Store
+.idea/
+.vscode/
+
+# Local DR drill binaries
+/dr-drill
+/restore-candidate

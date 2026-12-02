@@ -1,0 +1,18 @@
+run_id=a29e6668869f4549afbe72a52c67c8a2
+compose_project=w2cpay-wc-e2e-a29e6668869f4549afbe72a52c67c8a2
+compose_file=C:\Users\77986\Desktop\W2CPAY\tests\e2e\woocommerce\compose.yml
+failed_at=2026-08-03T21:29:05.5084079+00:00
+error=WooCommerce fixture verification failed with Docker exit code 1: Container w2cpay-wc-e2e-a29e6668869f4549afbe72a52c67c8a2-wordpress-1 Running 
+ Container w2cpay-wc-e2e-a29e6668869f4549afbe72a52c67c8a2-mariadb-1 Running 
+ Container w2cpay-wc-e2e-a29e6668869f4549afbe72a52c67c8a2-mariadb-1 Waiting 
+ Container w2cpay-wc-e2e-a29e6668869f4549afbe72a52c67c8a2-mariadb-1 Healthy 
+ Container w2cpay-wc-e2e-a29e6668869f4549afbe72a52c67c8a2-wordpress-1 Waiting 
+ Container w2cpay-wc-e2e-a29e6668869f4549afbe72a52c67c8a2-mariadb-1 Waiting 
+ Container w2cpay-wc-e2e-a29e6668869f4549afbe72a52c67c8a2-mariadb-1 Healthy 
+ Container w2cpay-wc-e2e-a29e6668869f4549afbe72a52c67c8a2-wordpress-1 Healthy 
+ Container w2cpay-wc-e2e-a29e6668869f4549afbe72a52c67c8a2-wpcli-run-77ddd869e4c1 Creating 
+ Container w2cpay-wc-e2e-a29e6668869f4549afbe72a52c67c8a2-wpcli-run-77ddd869e4c1 Created 
+[03-Aug-2026 21:29:05 UTC] PHP Warning:  Undefined array key "index_type" in /var/www/html/wp-admin/includes/upgrade.php on line 3069
+Warning: Undefined array key "index_type" in /var/www/html/wp-admin/includes/upgrade.php on line 3069
+[03-Aug-2026 21:29:05 UTC] PHP Warning:  Undefined array key "index_name" in /var/www/html/wp-admin/includes/upgrade.php on line 3075
+Warning: Undefined array key...

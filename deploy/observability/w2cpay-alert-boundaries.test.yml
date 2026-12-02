@@ -1,0 +1,181 @@
+# W2CPAY 告警边界单元测试(promtool unit test)
+# =============================================================================
+# 被测对象(固定,不修改):
+#   - deploy/observability/w2cpay-alerts.rules.yml
+#   - deploy/observability/w2cpay-recording.rules.yml
+#
+# 本文件专注锁定以下不变量(与其他 test 文件不重复):
+#   1. 严格 `>` 边界:HighInFlight(>200)、GoroutineLeak(>2000)
+#      —— ==阈值 静默(exp_alerts: []),严格 >阈值 且熬过 for: 后触发。
+#   2. HighLatencyP95(>0.75)—— 借 p95 录制规则,用直方图桶质量把 p95
+#      精确落在干净的 le 边界(静默 0.5 / 触发 1.0),规避浮点 ULP 脆性。
+#   3. for: 时间窗语义 —— 以 HighInFlight 为代表:条件为真但 eval_time
+#      < for: 时处于 pending(exp_alerts: [] 因 promtool 只列 firing);
+#      eval_time >= start+for: 时才真正 firing。证明的是 for: 闸门,而非仅 expr。
+#
+# 运行(容器 promtool,pinned):
+#   MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' docker run --rm \
+#     --entrypoint promtool -v "$(cygpath -am /c/Users/77986/Desktop/W2CPAY):/src" \
+#     prom/prometheus:v2.54.1 test rules \
+#     /src/deploy/observability/w2cpay-alert-boundaries.test.yml
+# 注:本文件与 *.rules.yml 同目录,rule_files 用裸文件名(相对本测试文件目录解析)。
+# 缩进一律空格,禁用 TAB。
+# =============================================================================
+rule_files:
+  - w2cpay-alerts.rules.yml
+  - w2cpay-recording.rules.yml
+
+# 规则重评估节拍。for: 依赖多次评估累计 active 时长,故必须逐拍推进。
+evaluation_interval: 1m
+
+tests:
+  # ---------------------------------------------------------------------------
+  # 测试 1:HighInFlight —— 严格 `>` 下界。值恰等于阈值 200,持续远超 for:5m,
+  # 仍必须静默(200 > 200 == false)。这钉死"==阈值不告警"这条易被写坏的不变量。
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'w2cpay_http_requests_in_flight'
+        values: '200+0x10'   # 恒为 200,覆盖 0..10m(> for:5m)
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: W2cpayApiHighInFlight
+        exp_alerts: []        # 严格 > :等于阈值绝不触发
+
+  # ---------------------------------------------------------------------------
+  # 测试 2:HighInFlight —— 严格 `>` 上侧 + for: 时间窗语义(pending -> firing)。
+  # 在途 = 250(> 200)自 t=0 起恒真;for: 5m。
+  #   eval 3m  -> active_for=3m < 5m  -> pending(promtool 不列 pending)-> []
+  #   eval 6m  -> active_for=6m >= 5m -> firing(校验 labels + 注解 $value=250)
+  #   eval 10m -> 持续 firing
+  # 该告警直接作用于原始 gauge(不经录制规则),无跨组一拍延迟,pending 自 t=0 起算。
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'w2cpay_http_requests_in_flight'
+        values: '250+0x10'   # 恒为 250,覆盖 0..10m
+    alert_rule_test:
+      # for: 窗内 —— pending,尚未 firing
+      - eval_time: 3m
+        alertname: W2cpayApiHighInFlight
+        exp_alerts: []
+      # 跨过 for: —— firing。gauge 无 job 等标签,故 exp_labels 仅告警自带 severity。
+      - eval_time: 6m
+        alertname: W2cpayApiHighInFlight
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "并发在途请求 250 持续高位"
+      # 持续高位仍 firing
+      - eval_time: 10m
+        alertname: W2cpayApiHighInFlight
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "并发在途请求 250 持续高位"
+
+  # ---------------------------------------------------------------------------
+  # 测试 3:GoroutineLeak —— 严格 `>` 下界。恰等于阈值 2000,持续超过 for:15m,
+  # 仍必须静默(2000 > 2000 == false)。
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'go_goroutines{job="w2cpay-api"}'
+        values: '2000+0x20'  # 恒为 2000,覆盖 0..20m(> for:15m)
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: W2cpayApiGoroutineLeak
+        exp_alerts: []        # 严格 > :等于阈值绝不触发
+
+  # ---------------------------------------------------------------------------
+  # 测试 4:GoroutineLeak —— 严格 `>` 上侧,熬过 for:15m 后触发。
+  # 数 = 2500(> 2000)自 t=0 起恒真;for: 15m。
+  #   eval 10m -> active_for=10m < 15m -> pending -> []
+  #   eval 20m -> active_for=20m >= 15m -> firing(校验 job 标签透传 + $value=2500)
+  # go_goroutines 带 job="w2cpay-api",该标签透传进告警,exp_labels 必须含它。
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'go_goroutines{job="w2cpay-api"}'
+        values: '2500+0x20'  # 恒为 2500,覆盖 0..20m
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: W2cpayApiGoroutineLeak
+        exp_alerts: []        # for: 窗内仍 pending
+      - eval_time: 20m
+        alertname: W2cpayApiGoroutineLeak
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: w2cpay-api
+            exp_annotations:
+              summary: "goroutine 数 2500 疑似泄漏"
+
+  # ---------------------------------------------------------------------------
+  # 测试 5:HighLatencyP95 —— 触发侧,p95 精确落在 le=1.0(干净边界)。
+  #
+  # 桶质量设计(每分钟增量,线性递增 -> rate 恒定 -> 每拍 p95 稳定):
+  #   le="0.5"  每分钟 +50   -> rate 比例 50
+  #   le="1.0"  每分钟 +90   -> rate 比例 90
+  #   le="+Inf" 每分钟 +100  -> rate 比例 100   (= 观测总数 obs)
+  # histogram_quantile(0.95): rank = 0.95 * obs = 0.95 * 100 = 95。
+  #   搜索首个 累计>=95 的桶:le=0.5(50)否、le=1.0(90)否 -> 落入 +Inf 溢出桶。
+  #   溢出规则:返回"最后一个有限桶的 upperBound" = le=1.0 = 1.0(精确,无浮点除法)。
+  # 关键:整数计数裕度(90 vs 95)对 ULP 免疫;p95 恒为 1.0 > 0.75。
+  # for:10m + rate[5m] 预热 + 录制组相对告警组一拍滞后,故 eval 取 30m 远超各窗。
+  # 桶单调性:任意时刻 50k <= 90k <= 100k 成立(k=分钟数)。
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'w2cpay_http_request_duration_seconds_bucket{route="checkout", le="0.5"}'
+        values: '0+50x30'    # 0,50,...,1500  (0..30m)
+      - series: 'w2cpay_http_request_duration_seconds_bucket{route="checkout", le="1.0"}'
+        values: '0+90x30'    # 0,90,...,2700
+      - series: 'w2cpay_http_request_duration_seconds_bucket{route="checkout", le="+Inf"}'
+        values: '0+100x30'   # 0,100,...,3000
+    promql_expr_test:
+      # 直接锁定录制规则输出:p95 精确 == 1.0(le 边界落点),独立于组评估顺序。
+      - expr: job:w2cpay_http_request_duration_seconds:p95
+        eval_time: 30m
+        exp_samples:
+          - labels: 'job:w2cpay_http_request_duration_seconds:p95{route="checkout"}'
+            value: 1
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: W2cpayApiHighLatencyP95
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              route: checkout
+            exp_annotations:
+              # $value=1.0 秒 -> humanizeDuration -> "1s"
+              summary: "route checkout p95 时延 1s 超阈"
+
+  # ---------------------------------------------------------------------------
+  # 测试 6:HighLatencyP95 —— 静默侧,p95 精确落在 le=0.5(干净边界)且 <= 0.75。
+  #
+  # 桶质量设计(仅两桶,构造 +Inf 溢出以精确落回 le=0.5):
+  #   le="0.5"  每分钟 +90   -> rate 比例 90
+  #   le="+Inf" 每分钟 +100  -> rate 比例 100  (obs)
+  # histogram_quantile(0.95): rank = 95。le=0.5(90) < 95 -> 落入 +Inf 溢出桶,
+  #   返回最后一个有限桶 upperBound = le=0.5 = 0.5(精确)。0.5 <= 0.75 -> 永不触发。
+  # 整数裕度(90 vs 95)对 ULP 免疫。eval 30m,验证持续静默。
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'w2cpay_http_request_duration_seconds_bucket{route="health", le="0.5"}'
+        values: '0+90x30'    # 0,90,...,2700
+      - series: 'w2cpay_http_request_duration_seconds_bucket{route="health", le="+Inf"}'
+        values: '0+100x30'   # 0,100,...,3000
+    promql_expr_test:
+      - expr: job:w2cpay_http_request_duration_seconds:p95
+        eval_time: 30m
+        exp_samples:
+          - labels: 'job:w2cpay_http_request_duration_seconds:p95{route="health"}'
+            value: 0.5
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: W2cpayApiHighLatencyP95
+        exp_alerts: []        # p95=0.5 <= 0.75,始终静默

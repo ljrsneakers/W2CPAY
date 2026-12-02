@@ -1,0 +1,49 @@
+services:
+  db:
+    image: mariadb:11.4.5
+    environment:
+      MARIADB_DATABASE: wordpress
+      MARIADB_USER: wordpress
+      MARIADB_PASSWORD: wordpress-test-only
+      MARIADB_ROOT_PASSWORD: root-test-only
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 2s
+      timeout: 2s
+      retries: 60
+    tmpfs: [/var/lib/mysql]
+  wordpress:
+    image: wordpress:6.8.2-php8.3-apache
+    depends_on:
+      db: {condition: service_healthy}
+    ports: ["127.0.0.1:18080:80"]
+    environment:
+      WORDPRESS_DB_HOST: db
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: wordpress-test-only
+      WORDPRESS_DB_NAME: wordpress
+      WORDPRESS_CONFIG_EXTRA: |
+        define('DISABLE_WP_CRON', true);
+        define('WP_ENVIRONMENT_TYPE', 'local');
+    volumes:
+      - wpdata:/var/www/html
+      - ../../:/var/www/html/wp-content/plugins/w2c-crypto-pay:ro
+      - ./:/fixture:ro
+  wpcli:
+    image: wordpress:cli-2.12.0-php8.3
+    user: "33:33"
+    depends_on:
+      db: {condition: service_healthy}
+      wordpress: {condition: service_started}
+    environment:
+      WORDPRESS_DB_HOST: db
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: wordpress-test-only
+      WORDPRESS_DB_NAME: wordpress
+    volumes:
+      - wpdata:/var/www/html
+      - ../../:/var/www/html/wp-content/plugins/w2c-crypto-pay:ro
+      - ./:/fixture:ro
+    entrypoint: ["sh", "-c", "sleep infinity"]
+volumes:
+  wpdata:

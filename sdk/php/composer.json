@@ -1,0 +1,19 @@
+{
+  "name": "w2cpay/w2c-crypto-pay-php",
+  "description": "Server-side W2C Crypto Pay webhook receiver and merchant API client",
+  "type": "library",
+  "license": "MIT",
+  "require": {
+    "php": "^8.2",
+    "ext-json": "*"
+  },
+  "suggest": {
+    "ext-curl": "Required by the included CurlTransport"
+  },
+  "autoload": {
+    "classmap": ["src/"]
+  },
+  "scripts": {
+    "test": "php tests/run.php"
+  }
+}

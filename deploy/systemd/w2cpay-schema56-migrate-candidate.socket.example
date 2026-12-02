@@ -1,0 +1,15 @@
+[Unit]
+Description=W2C Pay Schema 56 candidate migration control-session attestor socket
+
+[Socket]
+ListenStream=/run/w2cpay/schema56-control-session-attestor.sock
+FileDescriptorName=schema56-control-session-attestor
+SocketUser=w2cpay-schema56-migrator
+SocketGroup=w2cpay-schema56-migrator
+SocketMode=0600
+DirectoryMode=0755
+RemoveOnStop=yes
+Service=w2cpay-schema56-migrate-candidate.service
+
+# Example only. This unit has no install section and is not enabled
+# automatically. Starting it does not register or authorize Schema 56.

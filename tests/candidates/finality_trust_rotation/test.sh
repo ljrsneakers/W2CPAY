@@ -1,0 +1,3 @@
+#!/bin/sh
+set -eu
+/usr/local/go/bin/go test -race -cover ./internal/finalitytrust ./internal/finalitytrustrotation

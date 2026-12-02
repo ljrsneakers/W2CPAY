@@ -1,0 +1,21 @@
+//go:build !linux
+
+package migration
+
+import "context"
+
+type schema56PostgresExternalAdminPlaneProtocolControllerHostAgentCredentialFileSourceLinuxCandidate struct{}
+
+func newSchema56PostgresExternalAdminPlaneProtocolControllerHostAgentCredentialFileSourceLinuxCandidate(
+	string,
+	uint32,
+	[]string,
+) (*schema56PostgresExternalAdminPlaneProtocolControllerHostAgentCredentialFileSourceLinuxCandidate, error) {
+	return nil, errSchema56PostgresExternalAdminPlaneProtocolControllerHostAgentCandidate
+}
+
+func (*schema56PostgresExternalAdminPlaneProtocolControllerHostAgentCredentialFileSourceLinuxCandidate) loadSchema56PostgresExternalAdminPlaneProtocolControllerHostAgentCredentialsCandidate(
+	context.Context,
+) ([]schema56PostgresExternalAdminPlaneProtocolControllerHostAgentCredentialCandidate, error) {
+	return nil, errSchema56PostgresExternalAdminPlaneProtocolControllerHostAgentCandidate
+}

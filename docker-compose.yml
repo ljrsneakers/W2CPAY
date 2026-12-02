@@ -1,0 +1,1640 @@
+name: ${COMPOSE_PROJECT_NAME:-w2cpay}
+
+x-app-security: &app-security
+  user: "10001:10001"
+  labels:
+    com.w2cpay.release-authority-id: ${W2CPAY_RELEASE_AUTHORITY_ID:-unmanaged}
+  read_only: true
+  init: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=64m
+  restart: unless-stopped
+  stop_grace_period: 30s
+  pids_limit: 256
+  ulimits:
+    core:
+      soft: 0
+      hard: 0
+
+x-app-environment: &app-environment
+  W2CPAY_ENVIRONMENT: ${W2CPAY_ENVIRONMENT:-production}
+  W2CPAY_LOG_LEVEL: ${W2CPAY_LOG_LEVEL:-info}
+  W2CPAY_HTTP_ADDR: ${W2CPAY_HTTP_ADDR:-:8080}
+  W2CPAY_DATABASE_URL_FILE: /run/secrets/database_url
+  W2CPAY_REDIS_ADDR_FILE: /run/secrets/redis_addr
+  W2CPAY_REDIS_PASSWORD_FILE: /run/secrets/redis_password
+  W2CPAY_CONFIG_ENCRYPTION_KEY_FILE: /run/secrets/config_encryption_key
+  W2CPAY_MFA_SECRET_KEY_VERSION: ${W2CPAY_MFA_SECRET_KEY_VERSION:-1}
+
+x-app-build: &app-build
+  context: .
+  dockerfile: Dockerfile
+  args:
+    GO_BUILD_IMAGE: ${W2CPAY_GO_BUILD_IMAGE:-golang:1.26.5-alpine3.24}
+    APP_RUNTIME_IMAGE: ${W2CPAY_APP_RUNTIME_IMAGE:-alpine:3.24.1}
+    VERSION: ${W2CPAY_VERSION:-dev}
+    COMMIT: ${W2CPAY_COMMIT:-unknown}
+    BUILD_DATE: ${W2CPAY_BUILD_DATE:-unknown}
+
+x-process-healthcheck: &process-healthcheck
+  test:
+    - CMD-SHELL
+    - >-
+      kill -0 1 && marker="$${W2CPAY_HEARTBEAT_FILE}" &&
+      test -f "$$marker" && test -r "$$marker" &&
+      last="$$(cat "$$marker")" && test "$${#last}" -le 12 &&
+      case "$$last" in ''|*[!0-9]*) exit 1 ;; esac &&
+      now="$$(date +%s)" && age=$$((now - last)) &&
+      test "$$age" -ge 0 && test "$$age" -le 60
+  interval: 30s
+  timeout: 3s
+  retries: 3
+  start_period: 60s
+
+services:
+  postgres:
+    image: ${W2CPAY_POSTGRES_IMAGE:-postgres:16.14-alpine3.23}
+    command:
+      - postgres
+      - -c
+      - max_prepared_transactions=0
+    user: "70:70"
+    environment:
+      POSTGRES_DB: ${W2CPAY_POSTGRES_DB:-w2cpay}
+      POSTGRES_USER: ${W2CPAY_POSTGRES_USER:-w2cpay_owner}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      PGDATA: /var/lib/postgresql/data/pgdata
+    secrets:
+      - postgres_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - database
+      - finality-database-a
+      - finality-database-b
+      - discovery-database-a
+      - discovery-database-b
+      - discovery-database-aggregator
+      - discovery-database-promoter
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+      - /var/run/postgresql:rw,nosuid,nodev,mode=0770,uid=70,gid=70
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          pg_isready -q -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}" &&
+          test "$$(psql -X -Atq -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+          -c 'SHOW max_prepared_transactions')" = "0"
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    restart: unless-stopped
+    stop_grace_period: 60s
+    pids_limit: 256
+
+  redis:
+    build:
+      context: .
+      dockerfile: deploy/redis/Dockerfile
+      args:
+        REDIS_BASE_IMAGE: ${W2CPAY_REDIS_BASE_IMAGE:-redis:7.2.15-alpine3.21}
+    image: ${W2CPAY_REDIS_IMAGE:-w2cpay-redis:7.2.15}
+    user: "redis:redis"
+    secrets:
+      - redis_password
+    volumes:
+      - redis_data:/data
+    networks:
+      - cache
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/w2cpay-redis-healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+    stop_grace_period: 30s
+    pids_limit: 128
+
+  migrate-finality-repair:
+    profiles: ["finality-exact-paid-cutover"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/migrate"]
+    command: ["candidate-up-to", "55"]
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    environment:
+      W2CPAY_ENVIRONMENT: ${W2CPAY_ENVIRONMENT:-production}
+      W2CPAY_LOG_LEVEL: ${W2CPAY_LOG_LEVEL:-info}
+      W2CPAY_DATABASE_URL_FILE: /run/secrets/database_url
+      W2CPAY_MIGRATIONS_DIR: /app/migrations
+      W2CPAY_ALLOW_CANDIDATE_MIGRATION: ${W2CPAY_ALLOW_SCHEMA55_REPAIR_MIGRATION:-false}
+      W2CPAY_APPROVED_CANDIDATE_MIGRATION_TARGET: "55"
+    secrets:
+      - source: database_migrator_url
+        target: database_url
+    networks:
+      - database
+    depends_on:
+      # The repair requires the exact clean released base. Starting it from
+      # PostgreSQL health alone races the ordinary up-to-54 migrator when this
+      # profile is enabled on a fresh or lagging deployment.
+      migrate:
+        condition: service_completed_successfully
+    restart: "no"
+    pids_limit: 64
+
+  migrate-foundation:
+    profiles: ["finality-exact-paid-cutover"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/migrate"]
+    command: ["candidate-up-to", "56"]
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    environment:
+      W2CPAY_ENVIRONMENT: ${W2CPAY_ENVIRONMENT:-production}
+      W2CPAY_LOG_LEVEL: ${W2CPAY_LOG_LEVEL:-info}
+      W2CPAY_DATABASE_URL_FILE: /run/secrets/database_url
+      W2CPAY_MIGRATIONS_DIR: /app/migrations
+      W2CPAY_ALLOW_CANDIDATE_MIGRATION: ${W2CPAY_ALLOW_SCHEMA56_FOUNDATION_MIGRATION:-false}
+      W2CPAY_APPROVED_CANDIDATE_MIGRATION_TARGET: "56"
+    secrets:
+      - source: database_migrator_url
+        target: database_url
+    networks:
+      - database
+    depends_on:
+      migrate-finality-repair:
+        condition: service_completed_successfully
+    restart: "no"
+    pids_limit: 64
+
+  migrate:
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/migrate"]
+    command: ["up-to", "54"]
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    environment:
+      W2CPAY_ENVIRONMENT: ${W2CPAY_ENVIRONMENT:-production}
+      W2CPAY_LOG_LEVEL: ${W2CPAY_LOG_LEVEL:-info}
+      W2CPAY_DATABASE_URL_FILE: /run/secrets/database_url
+      W2CPAY_MIGRATIONS_DIR: /app/migrations
+    secrets:
+      - source: database_migrator_url
+        target: database_url
+    networks:
+      - database
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    pids_limit: 64
+
+  provision-runtime-logins:
+    image: ${W2CPAY_POSTGRES_IMAGE:-postgres:16.14-alpine3.23}
+    user: "70:70"
+    entrypoint: ["/opt/w2cpay/provision-runtime-logins.sh"]
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: ${W2CPAY_POSTGRES_DB:-w2cpay}
+      PGUSER: ${W2CPAY_POSTGRES_USER:-w2cpay_owner}
+      W2CPAY_POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      W2CPAY_DATABASE_API_PASSWORD_FILE: /run/secrets/database_api_password
+      W2CPAY_DATABASE_AUTH_PASSWORD_FILE: /run/secrets/database_auth_password
+      W2CPAY_DATABASE_BOOTSTRAP_PASSWORD_FILE: /run/secrets/database_bootstrap_password
+      W2CPAY_DATABASE_WORKER_PASSWORD_FILE: /run/secrets/database_worker_password
+      W2CPAY_DATABASE_RATE_INGESTOR_PASSWORD_FILE: /run/secrets/database_rate_ingestor_password
+      W2CPAY_DATABASE_MATCHER_PASSWORD_FILE: /run/secrets/database_matcher_password
+      W2CPAY_DATABASE_RECONCILER_PASSWORD_FILE: /run/secrets/database_reconciler_password
+      W2CPAY_DATABASE_WATCHER_PASSWORD_FILE: /run/secrets/database_watcher_password
+      W2CPAY_DATABASE_BACKUP_PASSWORD_FILE: /run/secrets/database_backup_password
+      W2CPAY_DATABASE_READONLY_PASSWORD_FILE: /run/secrets/database_readonly_password
+    secrets:
+      - postgres_password
+      - database_api_password
+      - database_auth_password
+      - database_bootstrap_password
+      - database_worker_password
+      - database_rate_ingestor_password
+      - database_matcher_password
+      - database_reconciler_password
+      - database_watcher_password
+      - database_backup_password
+      - database_readonly_password
+    volumes:
+      - type: bind
+        source: ./deploy/postgres/provision-runtime-logins.sh
+        target: /opt/w2cpay/provision-runtime-logins.sh
+        read_only: true
+      - type: bind
+        source: ./db/provision-runtime-logins.sql
+        target: /opt/w2cpay/provision-runtime-logins.sql
+        read_only: true
+    networks:
+      - database
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    restart: "no"
+    pids_limit: 64
+
+  provision-finality-exact-paid-logins:
+    profiles: ["finality-exact-paid-cutover"]
+    image: ${W2CPAY_POSTGRES_IMAGE:-postgres:16.14-alpine3.23}
+    user: "70:70"
+    entrypoint: ["/opt/w2cpay/provision-finality-exact-paid-logins.sh"]
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: ${W2CPAY_POSTGRES_DB:-w2cpay}
+      PGUSER: ${W2CPAY_POSTGRES_USER:-w2cpay_owner}
+      W2CPAY_POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      W2CPAY_DATABASE_FA_ADMISSION_PASSWORD_FILE: /run/secrets/database_fa_admission_password
+      W2CPAY_DATABASE_FA_FENCE_CONSUMPTION_PASSWORD_FILE: /run/secrets/database_fa_fence_consumption_password
+      W2CPAY_DATABASE_FA_EXACT_PAID_WORKFLOW_PASSWORD_FILE: /run/secrets/database_fa_exact_paid_workflow_password
+    secrets:
+      - postgres_password
+      - database_fa_admission_password
+      - database_fa_fence_consumption_password
+      - database_fa_exact_paid_workflow_password
+    volumes:
+      - type: bind
+        source: ./deploy/postgres/provision-finality-exact-paid-logins.sh
+        target: /opt/w2cpay/provision-finality-exact-paid-logins.sh
+        read_only: true
+      - type: bind
+        source: ./db/provision-finality-exact-paid-logins.sql
+        target: /opt/w2cpay/provision-finality-exact-paid-logins.sql
+        read_only: true
+    networks:
+      - database
+    depends_on:
+      provision-runtime-logins:
+        condition: service_completed_successfully
+      migrate-foundation:
+        condition: service_completed_successfully
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    restart: "no"
+    pids_limit: 64
+
+  provision-finality-authority:
+    profiles: ["finality-exact-paid-cutover"]
+    image: ${W2CPAY_POSTGRES_IMAGE:-postgres:16.14-alpine3.23}
+    user: "70:70"
+    entrypoint: ["/opt/w2cpay/provision-finality-authority.sh"]
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: ${W2CPAY_POSTGRES_DB:-w2cpay}
+      PGUSER: ${W2CPAY_POSTGRES_USER:-w2cpay_owner}
+      W2CPAY_POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      W2CPAY_FA_PRINCIPAL_ID: ${W2CPAY_FA_PRINCIPAL_ID:-}
+      W2CPAY_FA_BUSINESS_ROOT_ID: ${W2CPAY_FA_BUSINESS_ROOT_ID:-}
+    secrets:
+      - postgres_password
+    volumes:
+      - type: bind
+        source: ./deploy/postgres/provision-finality-authority.sh
+        target: /opt/w2cpay/provision-finality-authority.sh
+        read_only: true
+      - type: bind
+        source: ./db/provision-finality-authority.sql
+        target: /opt/w2cpay/provision-finality-authority.sql
+        read_only: true
+    networks:
+      - database
+    depends_on:
+      provision-finality-exact-paid-logins:
+        condition: service_completed_successfully
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    restart: "no"
+    pids_limit: 64
+
+  migrate-finality-cutover:
+    profiles: ["finality-exact-paid-cutover"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/migrate"]
+    command: ["candidate-up-to", "57"]
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    environment:
+      W2CPAY_ENVIRONMENT: ${W2CPAY_ENVIRONMENT:-production}
+      W2CPAY_LOG_LEVEL: ${W2CPAY_LOG_LEVEL:-info}
+      W2CPAY_DATABASE_URL_FILE: /run/secrets/database_url
+      W2CPAY_MIGRATIONS_DIR: /app/migrations
+      W2CPAY_ALLOW_CANDIDATE_MIGRATION: ${W2CPAY_ALLOW_SCHEMA57_CUTOVER_MIGRATION:-false}
+      W2CPAY_APPROVED_CANDIDATE_MIGRATION_TARGET: "57"
+    secrets:
+      - source: database_migrator_url
+        target: database_url
+    networks:
+      - database
+    depends_on:
+      postgres:
+        condition: service_healthy
+      provision-finality-authority:
+        condition: service_completed_successfully
+    restart: "no"
+    pids_limit: 64
+
+  # No listener or egress surface: this process owns only three isolated
+  # PostgreSQL capability pools and publishes readiness through a tmpfs marker.
+  finality-exact-paid-coordinator:
+    profiles: ["finality-exact-paid-cutover"]
+    <<: *app-security
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/finality-exact-paid-coordinator"]
+    environment:
+      W2CPAY_ENVIRONMENT: ${W2CPAY_ENVIRONMENT:-production}
+      W2CPAY_LOG_LEVEL: ${W2CPAY_LOG_LEVEL:-info}
+      W2CPAY_FA_ADMISSION_DATABASE_URL_FILE: /run/secrets/fa_admission_database_url
+      W2CPAY_FA_FENCE_CONSUMPTION_DATABASE_URL_FILE: /run/secrets/fa_fence_database_url
+      W2CPAY_FA_EXACT_PAID_DATABASE_URL_FILE: /run/secrets/fa_exact_paid_database_url
+      W2CPAY_FA_PRINCIPAL_ID: ${W2CPAY_FA_PRINCIPAL_ID:-}
+      W2CPAY_FA_BUSINESS_ROOT_ID: ${W2CPAY_FA_BUSINESS_ROOT_ID:-}
+      W2CPAY_FA_POOL_MAX_CONNECTIONS: ${W2CPAY_FA_POOL_MAX_CONNECTIONS:-4}
+      W2CPAY_FA_DELIVERY_POLL_INTERVAL: ${W2CPAY_FA_DELIVERY_POLL_INTERVAL:-1s}
+      W2CPAY_FA_DELIVERY_TIMEOUT: ${W2CPAY_FA_DELIVERY_TIMEOUT:-12s}
+      W2CPAY_FA_DELIVERY_LEASE: ${W2CPAY_FA_DELIVERY_LEASE:-30s}
+      W2CPAY_FA_DELIVERY_RETRY_DELAY: ${W2CPAY_FA_DELIVERY_RETRY_DELAY:-5s}
+      W2CPAY_DEPENDENCY_TIMEOUT: ${W2CPAY_DEPENDENCY_TIMEOUT:-10s}
+      W2CPAY_SHUTDOWN_TIMEOUT: ${W2CPAY_SHUTDOWN_TIMEOUT:-30s}
+      W2CPAY_HEARTBEAT_INTERVAL: ${W2CPAY_HEARTBEAT_INTERVAL:-15s}
+      W2CPAY_HEARTBEAT_FILE: /tmp/w2cpay-finality-exact-paid-heartbeat
+    secrets:
+      - source: database_fa_admission_url
+        target: fa_admission_database_url
+      - source: database_fa_fence_consumption_url
+        target: fa_fence_database_url
+      - source: database_fa_exact_paid_url
+        target: fa_exact_paid_database_url
+    networks:
+      - database
+    depends_on:
+      migrate-finality-cutover:
+        condition: service_completed_successfully
+    healthcheck: *process-healthcheck
+
+  api:
+    <<: *app-security
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/api"]
+    environment:
+      <<: *app-environment
+      W2CPAY_JWT_SIGNING_KEY_FILE: /run/secrets/jwt_signing_key
+      W2CPAY_AUTH_RATE_LIMIT_KEY_FILE: /run/secrets/auth_rate_limit_key
+      W2CPAY_AUTH_DATABASE_URL_FILE: /run/secrets/auth_database_url
+      # Dedicated read-only pool (role w2cpay_readonly_login), same PostgreSQL
+      # host/port/database as the api/auth URLs above; only the login differs.
+      # Serves read-only admin observation endpoints. Login provisioned by
+      # deploy/postgres/provision-runtime-logins.sh.
+      W2CPAY_DATABASE_READONLY_URL_FILE: /run/secrets/database_readonly_url
+      W2CPAY_ADMIN_ALLOWED_ORIGINS: ${W2CPAY_ADMIN_ALLOWED_ORIGINS:-}
+      W2CPAY_ADMIN_ACCESS_TTL: ${W2CPAY_ADMIN_ACCESS_TTL:-10m}
+      W2CPAY_ADMIN_REFRESH_TTL: ${W2CPAY_ADMIN_REFRESH_TTL:-24h}
+      W2CPAY_ADMIN_SESSION_TTL: ${W2CPAY_ADMIN_SESSION_TTL:-24h}
+      W2CPAY_API_KEY_KEK_KEYRING_FILE: /run/secrets/api_key_kek_keyring
+      W2CPAY_API_KEY_KEK_ACTIVE_VERSION: ${W2CPAY_API_KEY_KEK_ACTIVE_VERSION:-1}
+      W2CPAY_CHECKOUT_BASE_URL: ${W2CPAY_CHECKOUT_BASE_URL:?W2CPAY_CHECKOUT_BASE_URL is required}
+      # F1 gate: the public checkout view route stays unmounted unless this is
+      # explicitly true. Default false while the checkout read path is unfixed.
+      W2CPAY_CHECKOUT_ENABLED: ${W2CPAY_CHECKOUT_ENABLED:-false}
+      W2CPAY_PAYMENT_INTENT_REQUEST_TIMEOUT: ${W2CPAY_PAYMENT_INTENT_REQUEST_TIMEOUT:-10s}
+      W2CPAY_PAYMENT_INTENT_CLAIM_LEASE: ${W2CPAY_PAYMENT_INTENT_CLAIM_LEASE:-30s}
+      # This CIDR is also the dedicated nginx-to-API internal network below.
+      # No other application service is attached to that trust boundary.
+      W2CPAY_TRUSTED_PROXIES: ${W2CPAY_API_PROXY_SUBNET:-172.29.255.248/29}
+    secrets:
+      - source: database_api_url
+        target: database_url
+      - source: database_auth_url
+        target: auth_database_url
+      - source: database_readonly_url
+        target: database_readonly_url
+      - redis_addr
+      - redis_password
+      - jwt_signing_key
+      - auth_rate_limit_key
+      - config_encryption_key
+      - api_key_kek_keyring
+    networks:
+      - api-proxy
+      - database
+      - cache
+      - egress
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      provision-runtime-logins:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:8080/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  worker:
+    <<: *app-security
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/worker"]
+    environment:
+      <<: *app-environment
+      W2CPAY_HEARTBEAT_FILE: /tmp/w2cpay-heartbeat
+      W2CPAY_WORKER_API_NONCE_PURGE_INTERVAL: ${W2CPAY_WORKER_API_NONCE_PURGE_INTERVAL:-1m}
+      W2CPAY_WORKER_API_NONCE_PURGE_RUN_TIMEOUT: ${W2CPAY_WORKER_API_NONCE_PURGE_RUN_TIMEOUT:-5s}
+      W2CPAY_WORKER_API_NONCE_PURGE_BATCH_SIZE: ${W2CPAY_WORKER_API_NONCE_PURGE_BATCH_SIZE:-1000}
+      W2CPAY_WORKER_API_NONCE_PURGE_MAX_BATCHES: ${W2CPAY_WORKER_API_NONCE_PURGE_MAX_BATCHES:-10}
+      W2CPAY_WORKER_INVOICE_EXPIRY_POLL_INTERVAL: ${W2CPAY_WORKER_INVOICE_EXPIRY_POLL_INTERVAL:-10s}
+      W2CPAY_WORKER_INVOICE_EXPIRY_RUN_TIMEOUT: ${W2CPAY_WORKER_INVOICE_EXPIRY_RUN_TIMEOUT:-8s}
+      W2CPAY_WORKER_INVOICE_EXPIRY_BATCH_SIZE: ${W2CPAY_WORKER_INVOICE_EXPIRY_BATCH_SIZE:-100}
+      W2CPAY_WORKER_INVOICE_EXPIRY_INITIAL_BACKOFF: ${W2CPAY_WORKER_INVOICE_EXPIRY_INITIAL_BACKOFF:-1s}
+      W2CPAY_WORKER_WEBHOOK_POLL_INTERVAL: ${W2CPAY_WORKER_WEBHOOK_POLL_INTERVAL:-1s}
+      W2CPAY_WORKER_WEBHOOK_RUN_TIMEOUT: ${W2CPAY_WORKER_WEBHOOK_RUN_TIMEOUT:-12s}
+      W2CPAY_WORKER_WEBHOOK_BATCH_SIZE: ${W2CPAY_WORKER_WEBHOOK_BATCH_SIZE:-32}
+      W2CPAY_WORKER_WEBHOOK_MAX_CONCURRENCY: ${W2CPAY_WORKER_WEBHOOK_MAX_CONCURRENCY:-4}
+      W2CPAY_WORKER_WEBHOOK_LEASE_DURATION: ${W2CPAY_WORKER_WEBHOOK_LEASE_DURATION:-30s}
+      W2CPAY_WORKER_WEBHOOK_CONNECT_TIMEOUT: ${W2CPAY_WORKER_WEBHOOK_CONNECT_TIMEOUT:-3s}
+      W2CPAY_WORKER_WEBHOOK_REQUEST_TIMEOUT: ${W2CPAY_WORKER_WEBHOOK_REQUEST_TIMEOUT:-8s}
+      W2CPAY_WORKER_WEBHOOK_MAX_RESPONSE_BYTES: ${W2CPAY_WORKER_WEBHOOK_MAX_RESPONSE_BYTES:-65536}
+      W2CPAY_WORKER_WEBHOOK_MAX_REDIRECTS: ${W2CPAY_WORKER_WEBHOOK_MAX_REDIRECTS:-1}
+      W2CPAY_WORKER_WEBHOOK_VERIFICATION_POLL_INTERVAL: ${W2CPAY_WORKER_WEBHOOK_VERIFICATION_POLL_INTERVAL:-2s}
+      W2CPAY_WORKER_WEBHOOK_VERIFICATION_RUN_TIMEOUT: ${W2CPAY_WORKER_WEBHOOK_VERIFICATION_RUN_TIMEOUT:-12s}
+      W2CPAY_WORKER_WEBHOOK_VERIFICATION_REQUEST_TIMEOUT: ${W2CPAY_WORKER_WEBHOOK_VERIFICATION_REQUEST_TIMEOUT:-8s}
+      W2CPAY_WORKER_WEBHOOK_VERIFICATION_LEASE_DURATION: ${W2CPAY_WORKER_WEBHOOK_VERIFICATION_LEASE_DURATION:-30s}
+      W2CPAY_WORKER_WEBHOOK_VERIFICATION_MAX_CONCURRENCY: ${W2CPAY_WORKER_WEBHOOK_VERIFICATION_MAX_CONCURRENCY:-4}
+    secrets:
+      - source: database_worker_url
+        target: database_url
+      - redis_addr
+      - redis_password
+      - config_encryption_key
+    networks:
+      - database
+      - cache
+      - egress
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      provision-runtime-logins:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          kill -0 1 &&
+          marker="$${W2CPAY_HEARTBEAT_FILE:-/tmp/w2cpay-heartbeat}" &&
+          test -f "$$marker" && test -r "$$marker" &&
+          last="$$(cat "$$marker")" &&
+          test "$${#last}" -le 12 &&
+          case "$$last" in ''|*[!0-9]*) exit 1 ;; esac &&
+          now="$$(date +%s)" && age=$$((now - last)) &&
+          test "$$age" -ge 0 && test "$$age" -le 60
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 60s
+
+  rate-ingestor:
+    <<: *app-security
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/rate-ingestor"]
+    environment:
+      <<: *app-environment
+      W2CPAY_HEARTBEAT_FILE: /tmp/w2cpay-heartbeat
+      W2CPAY_RATE_INGESTOR_POLL_INTERVAL: ${W2CPAY_RATE_INGESTOR_POLL_INTERVAL:-5s}
+      W2CPAY_RATE_INGESTOR_RUN_TIMEOUT: ${W2CPAY_RATE_INGESTOR_RUN_TIMEOUT:-4s}
+      W2CPAY_RATE_INGESTOR_BATCH_SIZE: ${W2CPAY_RATE_INGESTOR_BATCH_SIZE:-32}
+      W2CPAY_RATE_INGESTOR_MAX_RESPONSE_BYTES: ${W2CPAY_RATE_INGESTOR_MAX_RESPONSE_BYTES:-65536}
+    secrets:
+      - source: database_rate_ingestor_url
+        target: database_url
+    networks:
+      - database
+      - egress
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      provision-runtime-logins:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          kill -0 1 &&
+          marker="$${W2CPAY_HEARTBEAT_FILE:-/tmp/w2cpay-heartbeat}" &&
+          test -f "$$marker" && test -r "$$marker" &&
+          last="$$(cat "$$marker")" &&
+          test "$${#last}" -le 12 &&
+          case "$$last" in ''|*[!0-9]*) exit 1 ;; esac &&
+          now="$$(date +%s)" && age=$$((now - last)) &&
+          test "$$age" -ge 0 && test "$$age" -le 60
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+
+  # These two services are deliberately outside the default profile. Their
+  # purpose-specific LOGINs/DSNs must be provisioned only after the associated
+  # provider groups have passed an independent operational review.
+  finality-attestor-a:
+    <<: *app-security
+    profiles: ["finality-attestors", "finality-collector-a"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/bin/sh", "/opt/w2cpay/start-independent-slot.sh", "A", "/app/finality-attestor"]
+    environment:
+      W2CPAY_ENVIRONMENT: ${W2CPAY_ENVIRONMENT:-production}
+      W2CPAY_LOG_LEVEL: ${W2CPAY_LOG_LEVEL:-info}
+      W2CPAY_DATABASE_URL_FILE: /run/secrets/finality_attestor_a_database_url
+      W2CPAY_HEARTBEAT_FILE: /tmp/w2cpay-finality-attestor-a-heartbeat
+      W2CPAY_HEARTBEAT_INTERVAL: ${W2CPAY_HEARTBEAT_INTERVAL:-15s}
+      W2CPAY_FINALITY_ATTESTOR_POLL_INTERVAL: ${W2CPAY_FINALITY_ATTESTOR_POLL_INTERVAL:-10s}
+      W2CPAY_FINALITY_ATTESTOR_RUN_TIMEOUT: ${W2CPAY_FINALITY_ATTESTOR_RUN_TIMEOUT:-8s}
+      W2CPAY_FINALITY_ATTESTOR_BATCH_SIZE: ${W2CPAY_FINALITY_ATTESTOR_BATCH_SIZE:-32}
+      W2CPAY_FINALITY_ATTESTOR_MAX_CONCURRENCY: ${W2CPAY_FINALITY_ATTESTOR_MAX_CONCURRENCY:-4}
+    secrets:
+      - source: database_finality_attestor_a_url
+        target: finality_attestor_a_database_url
+    volumes:
+      - type: bind
+        source: ./deploy/finality/verify-independence-manifests.sh
+        target: /opt/w2cpay/verify-independence-manifests.sh
+        read_only: true
+      - type: bind
+        source: ./deploy/finality/start-independent-slot.sh
+        target: /opt/w2cpay/start-independent-slot.sh
+        read_only: true
+      - type: bind
+        source: ${W2CPAY_FINALITY_MANIFEST_A_FILE:-./deploy/finality/manifests/a.env.example}
+        target: /run/finality-manifests/a.env
+        read_only: true
+      - type: bind
+        source: ${W2CPAY_FINALITY_MANIFEST_B_FILE:-./deploy/finality/manifests/b.env.example}
+        target: /run/finality-manifests/b.env
+        read_only: true
+    networks:
+      - finality-database-a
+      - finality-egress-a
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          kill -0 1 &&
+          marker="$${W2CPAY_HEARTBEAT_FILE:-/tmp/w2cpay-finality-attestor-a-heartbeat}" &&
+          test -f "$$marker" && test -r "$$marker" &&
+          last="$$(cat "$$marker")" &&
+          test "$${#last}" -le 12 &&
+          case "$$last" in ''|*[!0-9]*) exit 1 ;; esac &&
+          now="$$(date +%s)" && age=$$((now - last)) &&
+          test "$$age" -ge 0 && test "$$age" -le 60
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 60s
+
+  finality-attestor-b:
+    <<: *app-security
+    profiles: ["finality-attestors", "finality-collector-b"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/bin/sh", "/opt/w2cpay/start-independent-slot.sh", "B", "/app/finality-attestor"]
+    environment:
+      W2CPAY_ENVIRONMENT: ${W2CPAY_ENVIRONMENT:-production}
+      W2CPAY_LOG_LEVEL: ${W2CPAY_LOG_LEVEL:-info}
+      W2CPAY_DATABASE_URL_FILE: /run/secrets/finality_attestor_b_database_url
+      W2CPAY_HEARTBEAT_FILE: /tmp/w2cpay-finality-attestor-b-heartbeat
+      W2CPAY_HEARTBEAT_INTERVAL: ${W2CPAY_HEARTBEAT_INTERVAL:-15s}
+      W2CPAY_FINALITY_ATTESTOR_POLL_INTERVAL: ${W2CPAY_FINALITY_ATTESTOR_POLL_INTERVAL:-10s}
+      W2CPAY_FINALITY_ATTESTOR_RUN_TIMEOUT: ${W2CPAY_FINALITY_ATTESTOR_RUN_TIMEOUT:-8s}
+      W2CPAY_FINALITY_ATTESTOR_BATCH_SIZE: ${W2CPAY_FINALITY_ATTESTOR_BATCH_SIZE:-32}
+      W2CPAY_FINALITY_ATTESTOR_MAX_CONCURRENCY: ${W2CPAY_FINALITY_ATTESTOR_MAX_CONCURRENCY:-4}
+    secrets:
+      - source: database_finality_attestor_b_url
+        target: finality_attestor_b_database_url
+    volumes:
+      - type: bind
+        source: ./deploy/finality/verify-independence-manifests.sh
+        target: /opt/w2cpay/verify-independence-manifests.sh
+        read_only: true
+      - type: bind
+        source: ./deploy/finality/start-independent-slot.sh
+        target: /opt/w2cpay/start-independent-slot.sh
+        read_only: true
+      - type: bind
+        source: ${W2CPAY_FINALITY_MANIFEST_A_FILE:-./deploy/finality/manifests/a.env.example}
+        target: /run/finality-manifests/a.env
+        read_only: true
+      - type: bind
+        source: ${W2CPAY_FINALITY_MANIFEST_B_FILE:-./deploy/finality/manifests/b.env.example}
+        target: /run/finality-manifests/b.env
+        read_only: true
+    networks:
+      - finality-database-b
+      - finality-egress-b
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          kill -0 1 &&
+          marker="$${W2CPAY_HEARTBEAT_FILE:-/tmp/w2cpay-finality-attestor-b-heartbeat}" &&
+          test -f "$$marker" && test -r "$$marker" &&
+          last="$$(cat "$$marker")" &&
+          test "$${#last}" -le 12 &&
+          case "$$last" in ''|*[!0-9]*) exit 1 ;; esac &&
+          now="$$(date +%s)" && age=$$((now - last)) &&
+          test "$$age" -ge 0 && test "$$age" -le 60
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 60s
+
+  # V38 production discovery is an explicit, fail-closed profile. Each
+  # collector receives exactly one purpose-specific DSN and one egress path.
+  # V38 only accepts unauthenticated provider claims; no provider credential is
+  # mounted. The aggregator is database-only.
+  discovery-collector-a:
+    <<: *app-security
+    profiles: ["production-discovery", "discovery-collector-a"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/bin/sh", "/opt/w2cpay/start-discovery-role.sh", "collector", "A", "/app/discovery-collector"]
+    environment:
+      W2CPAY_ENVIRONMENT: ${W2CPAY_ENVIRONMENT:-production}
+      W2CPAY_LOG_LEVEL: ${W2CPAY_LOG_LEVEL:-info}
+      W2CPAY_DATABASE_URL_FILE: /run/secrets/database_url
+      W2CPAY_DISCOVERY_COLLECTOR_SLOT: A
+      W2CPAY_DISCOVERY_PROVIDER_AUTH_SCHEME: ${W2CPAY_DISCOVERY_PROVIDER_AUTH_SCHEME_A:-API_KEY_HEADER}
+      W2CPAY_DISCOVERY_PROVIDER_CREDENTIAL_REF: ${W2CPAY_DISCOVERY_PROVIDER_CREDENTIAL_REF_A:-secret://blocked-change-me-a}
+      W2CPAY_DISCOVERY_PROVIDER_API_KEY_FILE: /run/w2cpay-secrets/provider_api_key
+      W2CPAY_DISCOVERY_PRODUCTION_GATE: ${W2CPAY_DISCOVERY_PRODUCTION_GATE:-BLOCKED}
+      W2CPAY_HEARTBEAT_FILE: /tmp/w2cpay-discovery-collector-a-heartbeat
+      W2CPAY_DISCOVERY_COLLECTOR_POLL_INTERVAL: ${W2CPAY_DISCOVERY_COLLECTOR_POLL_INTERVAL:-5s}
+      W2CPAY_DISCOVERY_COLLECTOR_RUN_TIMEOUT: ${W2CPAY_DISCOVERY_COLLECTOR_RUN_TIMEOUT:-15s}
+      W2CPAY_DISCOVERY_COLLECTOR_BATCH_SIZE: ${W2CPAY_DISCOVERY_COLLECTOR_BATCH_SIZE:-32}
+    secrets:
+      - source: database_discovery_collector_a_url
+        target: database_url
+    volumes:
+      - type: bind
+        source: ./deploy/discovery/start-discovery-role.sh
+        target: /opt/w2cpay/start-discovery-role.sh
+        read_only: true
+      - type: bind
+        source: ${W2CPAY_DISCOVERY_PROVIDER_API_KEY_A_FILE:-./deploy/secrets/discovery_provider_api_key_a}
+        target: /run/w2cpay-secrets/provider_api_key
+        read_only: true
+    networks:
+      - discovery-database-a
+      - discovery-egress-a
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck: *process-healthcheck
+
+  discovery-collector-b:
+    <<: *app-security
+    profiles: ["production-discovery", "discovery-collector-b"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/bin/sh", "/opt/w2cpay/start-discovery-role.sh", "collector", "B", "/app/discovery-collector"]
+    environment:
+      W2CPAY_ENVIRONMENT: ${W2CPAY_ENVIRONMENT:-production}
+      W2CPAY_LOG_LEVEL: ${W2CPAY_LOG_LEVEL:-info}
+      W2CPAY_DATABASE_URL_FILE: /run/secrets/database_url
+      W2CPAY_DISCOVERY_COLLECTOR_SLOT: B
+      W2CPAY_DISCOVERY_PROVIDER_AUTH_SCHEME: ${W2CPAY_DISCOVERY_PROVIDER_AUTH_SCHEME_B:-API_KEY_HEADER}
+      W2CPAY_DISCOVERY_PROVIDER_CREDENTIAL_REF: ${W2CPAY_DISCOVERY_PROVIDER_CREDENTIAL_REF_B:-secret://blocked-change-me-b}
+      W2CPAY_DISCOVERY_PROVIDER_API_KEY_FILE: /run/w2cpay-secrets/provider_api_key
+      W2CPAY_DISCOVERY_PRODUCTION_GATE: ${W2CPAY_DISCOVERY_PRODUCTION_GATE:-BLOCKED}
+      W2CPAY_HEARTBEAT_FILE: /tmp/w2cpay-discovery-collector-b-heartbeat
+      W2CPAY_DISCOVERY_COLLECTOR_POLL_INTERVAL: ${W2CPAY_DISCOVERY_COLLECTOR_POLL_INTERVAL:-5s}
+      W2CPAY_DISCOVERY_COLLECTOR_RUN_TIMEOUT: ${W2CPAY_DISCOVERY_COLLECTOR_RUN_TIMEOUT:-15s}
+      W2CPAY_DISCOVERY_COLLECTOR_BATCH_SIZE: ${W2CPAY_DISCOVERY_COLLECTOR_BATCH_SIZE:-32}
+    secrets:
+      - source: database_discovery_collector_b_url
+        target: database_url
+    volumes:
+      - type: bind
+        source: ./deploy/discovery/start-discovery-role.sh
+        target: /opt/w2cpay/start-discovery-role.sh
+        read_only: true
+      - type: bind
+        source: ${W2CPAY_DISCOVERY_PROVIDER_API_KEY_B_FILE:-./deploy/secrets/discovery_provider_api_key_b}
+        target: /run/w2cpay-secrets/provider_api_key
+        read_only: true
+    networks:
+      - discovery-database-b
+      - discovery-egress-b
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck: *process-healthcheck
+
+  discovery-aggregator:
+    <<: *app-security
+    profiles: ["production-discovery", "discovery-aggregator"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/bin/sh", "/opt/w2cpay/start-discovery-role.sh", "aggregator", "NONE", "/app/discovery-aggregator"]
+    environment:
+      W2CPAY_ENVIRONMENT: ${W2CPAY_ENVIRONMENT:-production}
+      W2CPAY_LOG_LEVEL: ${W2CPAY_LOG_LEVEL:-info}
+      W2CPAY_DATABASE_URL_FILE: /run/secrets/database_url
+      W2CPAY_DISCOVERY_PRODUCTION_GATE: ${W2CPAY_DISCOVERY_PRODUCTION_GATE:-BLOCKED}
+      W2CPAY_HEARTBEAT_FILE: /tmp/w2cpay-discovery-aggregator-heartbeat
+      W2CPAY_DISCOVERY_AGGREGATOR_POLL_INTERVAL: ${W2CPAY_DISCOVERY_AGGREGATOR_POLL_INTERVAL:-5s}
+      W2CPAY_DISCOVERY_AGGREGATOR_RUN_TIMEOUT: ${W2CPAY_DISCOVERY_AGGREGATOR_RUN_TIMEOUT:-4s}
+      W2CPAY_DISCOVERY_AGGREGATOR_LEASE: ${W2CPAY_DISCOVERY_AGGREGATOR_LEASE:-15s}
+    secrets:
+      - source: database_discovery_aggregator_url
+        target: database_url
+    volumes:
+      - type: bind
+        source: ./deploy/discovery/start-discovery-role.sh
+        target: /opt/w2cpay/start-discovery-role.sh
+        read_only: true
+    networks:
+      - discovery-database-aggregator
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck: *process-healthcheck
+
+  # V39 is deliberately a separate database-only trust boundary. It may read
+  # reviewed canonical discovery decisions and invoke the narrowly granted
+  # promotion capability, but has no collector/provider network or secret.
+  discovery-promoter:
+    <<: *app-security
+    profiles: ["production-discovery", "discovery-promoter"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/bin/sh", "/opt/w2cpay/start-discovery-role.sh", "promoter", "NONE", "/app/discovery-promoter"]
+    environment:
+      W2CPAY_ENVIRONMENT: ${W2CPAY_ENVIRONMENT:-production}
+      W2CPAY_LOG_LEVEL: ${W2CPAY_LOG_LEVEL:-info}
+      W2CPAY_DATABASE_URL_FILE: /run/secrets/database_url
+      W2CPAY_DISCOVERY_PRODUCTION_GATE: ${W2CPAY_DISCOVERY_PRODUCTION_GATE:-BLOCKED}
+      W2CPAY_HEARTBEAT_FILE: /tmp/w2cpay-discovery-promoter-heartbeat
+      W2CPAY_DISCOVERY_PROMOTER_POLL_INTERVAL: ${W2CPAY_DISCOVERY_PROMOTER_POLL_INTERVAL:-5s}
+      W2CPAY_DISCOVERY_PROMOTER_RUN_TIMEOUT: ${W2CPAY_DISCOVERY_PROMOTER_RUN_TIMEOUT:-4s}
+      W2CPAY_DISCOVERY_PROMOTER_LEASE: ${W2CPAY_DISCOVERY_PROMOTER_LEASE:-15s}
+      W2CPAY_DISCOVERY_PROMOTER_BATCH_SIZE: ${W2CPAY_DISCOVERY_PROMOTER_BATCH_SIZE:-32}
+    secrets:
+      - source: database_discovery_promoter_url
+        target: database_url
+    volumes:
+      - type: bind
+        source: ./deploy/discovery/start-discovery-role.sh
+        target: /opt/w2cpay/start-discovery-role.sh
+        read_only: true
+    networks:
+      - discovery-database-promoter
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck: *process-healthcheck
+
+  # One-shot V45 impact clients. They have separate LOGIN/DSN files and no
+  # egress network. Invoke with `docker compose run --rm <service> <command>`.
+  activation-impact-assessor:
+    <<: *app-security
+    profiles: ["activation-impact-assessor"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/activation-impact"]
+    volumes:
+      - type: bind
+        source: ${W2CPAY_ACTIVATION_IMPACT_ASSESSOR_DSN_FILE:-./deploy/secrets/activation_impact_assessor_dsn}
+        target: /run/w2cpay-secrets/activation_impact_assessor_dsn
+        read_only: true
+    networks:
+      - database
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  activation-impact-approver:
+    <<: *app-security
+    profiles: ["activation-impact-approver"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/activation-impact"]
+    volumes:
+      - type: bind
+        source: ${W2CPAY_ACTIVATION_IMPACT_APPROVER_DSN_FILE:-./deploy/secrets/activation_impact_approver_dsn}
+        target: /run/w2cpay-secrets/activation_impact_approver_dsn
+        read_only: true
+    networks:
+      - database
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  # V52 blocked-promotion recovery is a four-person, one-shot workflow. Each
+  # capability has a distinct LOGIN/DSN and no egress network. No service has
+  # a generic unblock or skip operation.
+  discovery-recovery-requester:
+    <<: *app-security
+    profiles: ["discovery-recovery-requester"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/discovery-recovery"]
+    volumes:
+      - type: bind
+        source: ${W2CPAY_DISCOVERY_RECOVERY_REQUESTER_DSN_FILE:-./deploy/secrets/discovery_recovery_requester_dsn}
+        target: /run/w2cpay-secrets/discovery_recovery_requester_dsn
+        read_only: true
+    networks: [database]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  discovery-recovery-security:
+    <<: *app-security
+    profiles: ["discovery-recovery-security"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/discovery-recovery"]
+    volumes:
+      - type: bind
+        source: ${W2CPAY_DISCOVERY_RECOVERY_SECURITY_DSN_FILE:-./deploy/secrets/discovery_recovery_security_dsn}
+        target: /run/w2cpay-secrets/discovery_recovery_security_dsn
+        read_only: true
+    networks: [database]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  discovery-recovery-operations:
+    <<: *app-security
+    profiles: ["discovery-recovery-operations"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/discovery-recovery"]
+    volumes:
+      - type: bind
+        source: ${W2CPAY_DISCOVERY_RECOVERY_OPERATIONS_DSN_FILE:-./deploy/secrets/discovery_recovery_operations_dsn}
+        target: /run/w2cpay-secrets/discovery_recovery_operations_dsn
+        read_only: true
+    networks: [database]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  discovery-recovery-executor:
+    <<: *app-security
+    profiles: ["discovery-recovery-executor"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/discovery-recovery"]
+    volumes:
+      - type: bind
+        source: ${W2CPAY_DISCOVERY_RECOVERY_EXECUTOR_DSN_FILE:-./deploy/secrets/discovery_recovery_executor_dsn}
+        target: /run/w2cpay-secrets/discovery_recovery_executor_dsn
+        read_only: true
+    networks: [database]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  # V46 restore clients are deliberately separate one-shot trust boundaries.
+  # Their DSNs must target the restore database and use distinct LOGIN roles.
+  restore-migrate:
+    <<: *app-security
+    profiles: ["restore-migrate"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/migrate"]
+    command: ["up-to", "54"]
+    environment:
+      W2CPAY_ENVIRONMENT: ${W2CPAY_ENVIRONMENT:-production}
+      W2CPAY_DATABASE_URL_FILE: /run/w2cpay-secrets/restore_migrator_dsn
+      W2CPAY_MIGRATIONS_DIR: /app/migrations
+    volumes:
+      - type: bind
+        source: ${W2CPAY_RESTORE_MIGRATOR_DSN_FILE:-./deploy/secrets/restore_migrator_dsn}
+        target: /run/w2cpay-secrets/restore_migrator_dsn
+        read_only: true
+    networks: [database]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  restore-candidate-marker:
+    <<: *app-security
+    profiles: ["restore-candidate-marker"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/restore-candidate"]
+    volumes:
+      - type: bind
+        source: ${W2CPAY_RESTORE_MARKER_DSN_FILE:-./deploy/secrets/restore_marker_dsn}
+        target: /run/w2cpay-secrets/restore_marker_dsn
+        read_only: true
+    networks: [database]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  restore-candidate-verifier:
+    <<: *app-security
+    profiles: ["restore-candidate-verifier"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/restore-candidate"]
+    volumes:
+      - type: bind
+        source: ${W2CPAY_RESTORE_VERIFIER_DSN_FILE:-./deploy/secrets/restore_verifier_dsn}
+        target: /run/w2cpay-secrets/restore_verifier_dsn
+        read_only: true
+    networks: [database]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  restore-candidate-approver:
+    <<: *app-security
+    profiles: ["restore-candidate-approver"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/restore-candidate"]
+    volumes:
+      - type: bind
+        source: ${W2CPAY_RESTORE_APPROVER_DSN_FILE:-./deploy/secrets/restore_approver_dsn}
+        target: /run/w2cpay-secrets/restore_approver_dsn
+        read_only: true
+    networks: [database]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  restore-release-exporter:
+    <<: *app-security
+    profiles: ["restore-release-exporter"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/release-evidence"]
+    volumes:
+      - type: bind
+        source: ${W2CPAY_RESTORE_EXPORTER_DSN_FILE:-./deploy/secrets/restore_exporter_dsn}
+        target: /run/w2cpay-secrets/restore_exporter_dsn
+        read_only: true
+    networks: [database]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  dr-drill-marker:
+    <<: *app-security
+    profiles: ["dr-drill-marker"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/dr-drill"]
+    volumes:
+      - type: bind
+        source: ${W2CPAY_DR_DRILL_MARKER_DSN_FILE:-./deploy/secrets/dr_drill_marker_dsn}
+        target: /run/w2cpay-secrets/dr_drill_marker_dsn
+        read_only: true
+    networks: [database]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  dr-drill-verifier:
+    <<: *app-security
+    profiles: ["dr-drill-verifier"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/dr-drill"]
+    volumes:
+      - type: bind
+        source: ${W2CPAY_DR_DRILL_VERIFIER_DSN_FILE:-./deploy/secrets/dr_drill_verifier_dsn}
+        target: /run/w2cpay-secrets/dr_drill_verifier_dsn
+        read_only: true
+    networks: [database]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  dr-drill-exporter:
+    <<: *app-security
+    profiles: ["dr-drill-exporter"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/dr-drill"]
+    volumes:
+      - type: bind
+        source: ${W2CPAY_DR_DRILL_EXPORTER_DSN_FILE:-./deploy/secrets/dr_drill_exporter_dsn}
+        target: /run/w2cpay-secrets/dr_drill_exporter_dsn
+        read_only: true
+    networks: [database]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  watcher:
+    <<: *app-security
+    # V27 compatibility runner: one LOGIN can read both provider groups. It is
+    # intentionally excluded from the default/production topology.
+    profiles: ["unsafe-legacy-discovery"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/watcher"]
+    environment:
+      <<: *app-environment
+      W2CPAY_HEARTBEAT_FILE: /tmp/w2cpay-heartbeat
+      W2CPAY_WATCHER_POLL_INTERVAL: ${W2CPAY_WATCHER_POLL_INTERVAL:-5s}
+      W2CPAY_WATCHER_RUN_TIMEOUT: ${W2CPAY_WATCHER_RUN_TIMEOUT:-15s}
+      W2CPAY_WATCHER_BLOCK_WINDOW: ${W2CPAY_WATCHER_BLOCK_WINDOW:-16}
+      W2CPAY_WATCHER_MAX_CONCURRENCY: ${W2CPAY_WATCHER_MAX_CONCURRENCY:-4}
+      W2CPAY_WATCHER_MAX_RESPONSE_BYTES: ${W2CPAY_WATCHER_MAX_RESPONSE_BYTES:-2097152}
+      W2CPAY_WATCHER_MAX_CURSOR_LAG_BLOCKS: ${W2CPAY_WATCHER_MAX_CURSOR_LAG_BLOCKS:-120}
+      W2CPAY_WATCHER_ALLOW_LEGACY_COMBINED_EXECUTION: ${W2CPAY_WATCHER_ALLOW_LEGACY_COMBINED_EXECUTION:-false}
+    secrets:
+      - source: database_watcher_url
+        target: database_url
+    networks:
+      - database
+      - egress
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      provision-runtime-logins:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          kill -0 1 &&
+          marker="$${W2CPAY_HEARTBEAT_FILE:-/tmp/w2cpay-heartbeat}" &&
+          test -f "$$marker" && test -r "$$marker" &&
+          last="$$(cat "$$marker")" &&
+          test "$${#last}" -le 12 &&
+          case "$$last" in ''|*[!0-9]*) exit 1 ;; esac &&
+          now="$$(date +%s)" && age=$$((now - last)) &&
+          test "$$age" -ge 0 && test "$$age" -le 60
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 60s
+
+  matcher:
+    <<: *app-security
+    profiles: ["legacy-schema54"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/matcher"]
+    environment:
+      W2CPAY_ENVIRONMENT: ${W2CPAY_ENVIRONMENT:-production}
+      W2CPAY_LOG_LEVEL: ${W2CPAY_LOG_LEVEL:-info}
+      # Immutable tripwire for the legacy V1 money call chain. Do not make
+      # this operator-overridable; Schema56 remains stopped-safe and unwired.
+      W2CPAY_PAYMENT_RUNTIME_SCHEMA_VERSION: "54"
+      W2CPAY_DATABASE_URL_FILE: /run/secrets/database_url
+      W2CPAY_HEARTBEAT_FILE: /tmp/w2cpay-matcher-heartbeat
+      W2CPAY_HEARTBEAT_INTERVAL: ${W2CPAY_HEARTBEAT_INTERVAL:-15s}
+      W2CPAY_MATCHER_POLL_INTERVAL: ${W2CPAY_MATCHER_POLL_INTERVAL:-5s}
+      W2CPAY_MATCHER_RUN_TIMEOUT: ${W2CPAY_MATCHER_RUN_TIMEOUT:-4s}
+      W2CPAY_MATCHER_BATCH_SIZE: ${W2CPAY_MATCHER_BATCH_SIZE:-100}
+      W2CPAY_MATCHER_INITIAL_BACKOFF: ${W2CPAY_MATCHER_INITIAL_BACKOFF:-1s}
+    secrets:
+      - source: database_matcher_url
+        target: database_url
+    networks:
+      - database
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      provision-runtime-logins:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          kill -0 1 &&
+          marker="$${W2CPAY_HEARTBEAT_FILE:-/tmp/w2cpay-matcher-heartbeat}" &&
+          test -f "$$marker" && test -r "$$marker" &&
+          last="$$(cat "$$marker")" &&
+          test "$${#last}" -le 12 &&
+          case "$$last" in ''|*[!0-9]*) exit 1 ;; esac &&
+          now="$$(date +%s)" && age=$$((now - last)) &&
+          test "$$age" -ge 0 && test "$$age" -le 60
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+
+  # V29 database-only paid-state reconciler. It receives only its
+  # purpose-specific PostgreSQL DSN and has no cache or egress attachment.
+  reconciler:
+    <<: *app-security
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/reconciler"]
+    environment:
+      W2CPAY_ENVIRONMENT: ${W2CPAY_ENVIRONMENT:-production}
+      W2CPAY_LOG_LEVEL: ${W2CPAY_LOG_LEVEL:-info}
+      # Must remain identical to the legacy Matcher boundary and the bounded
+      # migrate target. A later funding runtime requires an explicit cutover.
+      W2CPAY_PAYMENT_RUNTIME_SCHEMA_VERSION: "54"
+      W2CPAY_DATABASE_URL_FILE: /run/secrets/database_url
+      W2CPAY_DATABASE_MAX_CONNS: ${W2CPAY_RECONCILER_DATABASE_MAX_CONNS:-4}
+      W2CPAY_DATABASE_MIN_CONNS: ${W2CPAY_RECONCILER_DATABASE_MIN_CONNS:-1}
+      W2CPAY_HEARTBEAT_FILE: /tmp/w2cpay-reconciler-heartbeat
+      W2CPAY_HEARTBEAT_INTERVAL: ${W2CPAY_HEARTBEAT_INTERVAL:-15s}
+      W2CPAY_RECONCILER_POLL_INTERVAL: ${W2CPAY_RECONCILER_POLL_INTERVAL:-10s}
+      W2CPAY_RECONCILER_RUN_TIMEOUT: ${W2CPAY_RECONCILER_RUN_TIMEOUT:-8s}
+      W2CPAY_RECONCILER_BATCH_SIZE: ${W2CPAY_RECONCILER_BATCH_SIZE:-100}
+      W2CPAY_RECONCILER_INITIAL_BACKOFF: ${W2CPAY_RECONCILER_INITIAL_BACKOFF:-1s}
+    secrets:
+      - source: database_reconciler_url
+        target: database_url
+    networks:
+      - database
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      provision-runtime-logins:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          kill -0 1 &&
+          marker="$${W2CPAY_HEARTBEAT_FILE:-/tmp/w2cpay-reconciler-heartbeat}" &&
+          test -f "$$marker" && test -r "$$marker" &&
+          last="$$(cat "$$marker")" &&
+          test "$${#last}" -le 12 &&
+          case "$$last" in ''|*[!0-9]*) exit 1 ;; esac &&
+          now="$$(date +%s)" && age=$$((now - last)) &&
+          test "$$age" -ge 0 && test "$$age" -le 60
+      interval: 30s
+      timeout: 3s
+      retries: 2
+      start_period: 15s
+
+  admin-web:
+    image: ${W2CPAY_ADMIN_WEB_IMAGE:-w2cpay-admin-web:local}
+    labels:
+      com.w2cpay.release-authority-id: ${W2CPAY_RELEASE_AUTHORITY_ID:-unmanaged}
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+      args:
+        NGINX_UNPRIVILEGED_IMAGE: ${W2CPAY_NGINX_UNPRIVILEGED_IMAGE:-nginxinc/nginx-unprivileged:1.30.4-alpine3.24}
+        WEB_APP: admin
+    user: "101:101"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+      - /var/cache/nginx:rw,nosuid,nodev,size=16m
+    networks:
+      - application
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    pids_limit: 64
+
+  checkout-web:
+    image: ${W2CPAY_CHECKOUT_WEB_IMAGE:-w2cpay-checkout-web:local}
+    labels:
+      com.w2cpay.release-authority-id: ${W2CPAY_RELEASE_AUTHORITY_ID:-unmanaged}
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+      args:
+        NGINX_UNPRIVILEGED_IMAGE: ${W2CPAY_NGINX_UNPRIVILEGED_IMAGE:-nginxinc/nginx-unprivileged:1.30.4-alpine3.24}
+        WEB_APP: checkout
+    user: "101:101"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+      - /var/cache/nginx:rw,nosuid,nodev,size=16m
+    networks:
+      - application
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    pids_limit: 64
+
+  init-admin:
+    <<: *app-security
+    profiles: ["tools"]
+    image: ${W2CPAY_IMAGE:-w2cpay:local}
+    build: *app-build
+    entrypoint: ["/app/w2cpayctl"]
+    environment:
+      W2CPAY_ENVIRONMENT: ${W2CPAY_ENVIRONMENT:-production}
+      W2CPAY_LOG_LEVEL: ${W2CPAY_LOG_LEVEL:-info}
+      W2CPAY_DATABASE_URL_FILE: /run/secrets/database_url
+      W2CPAY_DATABASE_MIN_CONNS: "0"
+      W2CPAY_DATABASE_MAX_CONNS: "1"
+      W2CPAY_ADMIN_PASSWORD_FILE: /run/secrets/admin_password
+      W2CPAY_CONFIG_ENCRYPTION_KEY_FILE: /run/secrets/config_encryption_key
+      W2CPAY_MFA_SECRET_KEY_VERSION: ${W2CPAY_MFA_SECRET_KEY_VERSION:-1}
+    secrets:
+      - source: database_bootstrap_url
+        target: database_url
+      - admin_password
+      - config_encryption_key
+    networks:
+      - database
+    depends_on:
+      provision-runtime-logins:
+        condition: service_completed_successfully
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    restart: "no"
+    pids_limit: 64
+
+  backup-tool:
+    image: ${W2CPAY_POSTGRES_IMAGE:-postgres:16.14-alpine3.23}
+    profiles: ["tools"]
+    user: "70:70"
+    entrypoint: ["/opt/w2cpay/backup-entrypoint.sh"]
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: ${W2CPAY_POSTGRES_DB:-w2cpay}
+      PGUSER: w2cpay_backup_login
+      W2CPAY_DATABASE_BACKUP_PASSWORD_FILE: /run/secrets/database_backup_password
+    secrets:
+      - database_backup_password
+    volumes:
+      - type: bind
+        source: ./deploy/postgres/backup-entrypoint.sh
+        target: /opt/w2cpay/backup-entrypoint.sh
+        read_only: true
+    networks:
+      - database
+    depends_on:
+      postgres:
+        condition: service_healthy
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    restart: "no"
+    pids_limit: 64
+
+  restore-tool:
+    image: ${W2CPAY_POSTGRES_IMAGE:-postgres:16.14-alpine3.23}
+    profiles: ["tools"]
+    user: "70:70"
+    entrypoint: ["/opt/w2cpay/restore-entrypoint.sh"]
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: ${W2CPAY_POSTGRES_USER:-w2cpay_owner}
+      W2CPAY_PRIMARY_DATABASE: ${W2CPAY_POSTGRES_DB:-w2cpay}
+      W2CPAY_POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    volumes:
+      - type: bind
+        source: ./deploy/postgres/restore-entrypoint.sh
+        target: /opt/w2cpay/restore-entrypoint.sh
+        read_only: true
+      - type: bind
+        source: ./deploy/postgres/isolate-database.sh
+        target: /opt/w2cpay/isolate-database.sh
+        read_only: true
+    networks:
+      - database
+    depends_on:
+      postgres:
+        condition: service_healthy
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    restart: "no"
+    pids_limit: 64
+  restore-verify-tool:
+    image: ${W2CPAY_POSTGRES_IMAGE:-postgres:16.14-alpine3.23}
+    profiles: ["tools"]
+    user: "70:70"
+    entrypoint: ["/opt/w2cpay/restore-verify.sh"]
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: ${W2CPAY_POSTGRES_USER:-w2cpay_owner}
+      W2CPAY_POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      W2CPAY_DATABASE_API_PASSWORD_FILE: /run/secrets/database_api_password
+      W2CPAY_DATABASE_AUTH_PASSWORD_FILE: /run/secrets/database_auth_password
+      W2CPAY_DATABASE_BOOTSTRAP_PASSWORD_FILE: /run/secrets/database_bootstrap_password
+      W2CPAY_DATABASE_WORKER_PASSWORD_FILE: /run/secrets/database_worker_password
+      W2CPAY_DATABASE_RATE_INGESTOR_PASSWORD_FILE: /run/secrets/database_rate_ingestor_password
+      W2CPAY_DATABASE_MATCHER_PASSWORD_FILE: /run/secrets/database_matcher_password
+      W2CPAY_DATABASE_RECONCILER_PASSWORD_FILE: /run/secrets/database_reconciler_password
+      W2CPAY_DATABASE_WATCHER_PASSWORD_FILE: /run/secrets/database_watcher_password
+    secrets:
+      - postgres_password
+      - database_api_password
+      - database_auth_password
+      - database_bootstrap_password
+      - database_worker_password
+      - database_rate_ingestor_password
+      - database_matcher_password
+      - database_reconciler_password
+      - database_watcher_password
+    volumes:
+      - type: bind
+        source: ./deploy/postgres/restore-verify.sh
+        target: /opt/w2cpay/restore-verify.sh
+        read_only: true
+      - type: bind
+        source: ./tests/sql/001_schema_smoke.sql
+        target: /opt/w2cpay/tests/001_schema_smoke.sql
+        read_only: true
+      - type: bind
+        source: ./tests/sql/023_rate_ingestor_capability_boundary.sql
+        target: /opt/w2cpay/tests/023_rate_ingestor_capability_boundary.sql
+        read_only: true
+      - type: bind
+        source: ./tests/sql/025_tron_finality_capability_boundary.sql
+        target: /opt/w2cpay/tests/025_tron_finality_capability_boundary.sql
+        read_only: true
+      - type: bind
+        source: ./tests/sql/035_reconciler_capability_boundary.sql
+        target: /opt/w2cpay/tests/035_reconciler_capability_boundary.sql
+        read_only: true
+    networks:
+      - database
+    depends_on:
+      postgres:
+        condition: service_healthy
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    restart: "no"
+    pids_limit: 64
+  nginx:
+    image: ${W2CPAY_NGINX_IMAGE:-w2cpay-nginx:local}
+    labels:
+      com.w2cpay.release-authority-id: ${W2CPAY_RELEASE_AUTHORITY_ID:-unmanaged}
+    build:
+      context: .
+      dockerfile: deploy/nginx/Dockerfile
+      args:
+        NGINX_UNPRIVILEGED_IMAGE: ${W2CPAY_NGINX_UNPRIVILEGED_IMAGE:-nginxinc/nginx-unprivileged:1.30.4-alpine3.24}
+    user: "101:101"
+    environment:
+      W2CPAY_ENVIRONMENT: ${W2CPAY_ENVIRONMENT:-production}
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+      - /var/cache/nginx:rw,nosuid,nodev,size=16m
+      - /run/w2cpay-tls:rw,nosuid,nodev,size=8m,mode=0700,uid=101,gid=101
+    volumes:
+      - type: bind
+        source: ${W2CPAY_TLS_CERT_DIR:-./deploy/nginx/certs}
+        target: /certs
+        read_only: true
+    networks:
+      - edge
+      - application
+      - api-proxy
+    ports:
+      - "${W2CPAY_PUBLIC_BIND:-127.0.0.1}:${W2CPAY_HTTP_PORT:-80}:8080"
+      - "${W2CPAY_PUBLIC_BIND:-127.0.0.1}:${W2CPAY_HTTPS_PORT:-443}:8443"
+    depends_on:
+      api:
+        condition: service_healthy
+      admin-web:
+        condition: service_healthy
+      checkout-web:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:8080/nginx-health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+    stop_grace_period: 30s
+    pids_limit: 128
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  edge:
+  application:
+    internal: true
+  api-proxy:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${W2CPAY_API_PROXY_SUBNET:-172.29.255.248/29}
+  database:
+    internal: true
+  cache:
+    internal: true
+  egress:
+  # A/B use separate outward-facing bridge paths but still share the internal
+  # database network. Host firewall/proxy policy must enforce destination
+  # allowlists; Compose bridges alone are not a complete egress boundary.
+  finality-egress-a:
+    driver: bridge
+  finality-egress-b:
+    driver: bridge
+  finality-database-a:
+    internal: true
+  finality-database-b:
+    internal: true
+  discovery-egress-a:
+    driver: bridge
+  discovery-egress-b:
+    driver: bridge
+  discovery-database-a:
+    internal: true
+  discovery-database-b:
+    internal: true
+  discovery-database-aggregator:
+    internal: true
+  discovery-database-promoter:
+    internal: true
+
+secrets:
+  postgres_password:
+    file: ${W2CPAY_POSTGRES_PASSWORD_FILE:-./deploy/secrets/postgres_password}
+  database_api_url:
+    file: ${W2CPAY_DATABASE_API_URL_FILE:-./deploy/secrets/database_api_url}
+  database_auth_url:
+    file: ${W2CPAY_DATABASE_AUTH_URL_FILE:-./deploy/secrets/database_auth_url}
+  database_readonly_url:
+    file: ${W2CPAY_DATABASE_READONLY_URL_FILE:-./deploy/secrets/database_readonly_url}
+  database_bootstrap_url:
+    file: ${W2CPAY_DATABASE_BOOTSTRAP_URL_FILE:-./deploy/secrets/database_bootstrap_url}
+  database_worker_url:
+    file: ${W2CPAY_DATABASE_WORKER_URL_FILE:-./deploy/secrets/database_worker_url}
+  database_rate_ingestor_url:
+    file: ${W2CPAY_DATABASE_RATE_INGESTOR_URL_FILE:-./deploy/secrets/database_rate_ingestor_url}
+  database_matcher_url:
+    file: ${W2CPAY_DATABASE_MATCHER_URL_FILE:-./deploy/secrets/database_matcher_url}
+  database_reconciler_url:
+    file: ${W2CPAY_DATABASE_RECONCILER_URL_FILE:-./deploy/secrets/database_reconciler_url}
+  database_watcher_url:
+    file: ${W2CPAY_DATABASE_WATCHER_URL_FILE:-./deploy/secrets/database_watcher_url}
+  database_finality_attestor_a_url:
+    file: ${W2CPAY_DATABASE_FINALITY_ATTESTOR_A_URL_FILE:-./deploy/secrets/database_finality_attestor_a_url}
+  database_finality_attestor_b_url:
+    file: ${W2CPAY_DATABASE_FINALITY_ATTESTOR_B_URL_FILE:-./deploy/secrets/database_finality_attestor_b_url}
+  database_discovery_collector_a_url:
+    file: ${W2CPAY_DATABASE_DISCOVERY_COLLECTOR_A_URL_FILE:-./deploy/secrets/database_discovery_collector_a_url}
+  database_discovery_collector_b_url:
+    file: ${W2CPAY_DATABASE_DISCOVERY_COLLECTOR_B_URL_FILE:-./deploy/secrets/database_discovery_collector_b_url}
+  database_discovery_aggregator_url:
+    file: ${W2CPAY_DATABASE_DISCOVERY_AGGREGATOR_URL_FILE:-./deploy/secrets/database_discovery_aggregator_url}
+  database_discovery_promoter_url:
+    file: ${W2CPAY_DATABASE_DISCOVERY_PROMOTER_URL_FILE:-./deploy/secrets/database_discovery_promoter_url}
+  database_migrator_url:
+    file: ${W2CPAY_DATABASE_MIGRATOR_URL_FILE:-./deploy/secrets/database_migrator_url}
+  database_api_password:
+    file: ${W2CPAY_DATABASE_API_PASSWORD_FILE:-./deploy/secrets/database_api_password}
+  database_auth_password:
+    file: ${W2CPAY_DATABASE_AUTH_PASSWORD_FILE:-./deploy/secrets/database_auth_password}
+  database_bootstrap_password:
+    file: ${W2CPAY_DATABASE_BOOTSTRAP_PASSWORD_FILE:-./deploy/secrets/database_bootstrap_password}
+  database_worker_password:
+    file: ${W2CPAY_DATABASE_WORKER_PASSWORD_FILE:-./deploy/secrets/database_worker_password}
+  database_rate_ingestor_password:
+    file: ${W2CPAY_DATABASE_RATE_INGESTOR_PASSWORD_FILE:-./deploy/secrets/database_rate_ingestor_password}
+  database_matcher_password:
+    file: ${W2CPAY_DATABASE_MATCHER_PASSWORD_FILE:-./deploy/secrets/database_matcher_password}
+  database_reconciler_password:
+    file: ${W2CPAY_DATABASE_RECONCILER_PASSWORD_FILE:-./deploy/secrets/database_reconciler_password}
+  database_watcher_password:
+    file: ${W2CPAY_DATABASE_WATCHER_PASSWORD_FILE:-./deploy/secrets/database_watcher_password}
+  database_backup_password:
+    file: ${W2CPAY_DATABASE_BACKUP_PASSWORD_FILE:-./deploy/secrets/database_backup_password}
+  database_fa_admission_url:
+    file: ${W2CPAY_FA_ADMISSION_DATABASE_URL_FILE:-./deploy/secrets/database_fa_admission_url}
+  database_fa_fence_consumption_url:
+    file: ${W2CPAY_FA_FENCE_CONSUMPTION_DATABASE_URL_FILE:-./deploy/secrets/database_fa_fence_consumption_url}
+  database_fa_exact_paid_url:
+    file: ${W2CPAY_FA_EXACT_PAID_DATABASE_URL_FILE:-./deploy/secrets/database_fa_exact_paid_workflow_url}
+  database_fa_admission_password:
+    file: ${W2CPAY_FA_ADMISSION_PASSWORD_FILE:-./deploy/secrets/database_fa_admission_password}
+  database_fa_fence_consumption_password:
+    file: ${W2CPAY_FA_FENCE_CONSUMPTION_PASSWORD_FILE:-./deploy/secrets/database_fa_fence_consumption_password}
+  database_fa_exact_paid_workflow_password:
+    file: ${W2CPAY_DATABASE_FA_EXACT_PAID_WORKFLOW_PASSWORD_FILE:-./deploy/secrets/database_fa_exact_paid_workflow_password}
+  database_readonly_password:
+    file: ${W2CPAY_DATABASE_READONLY_PASSWORD_FILE:-./deploy/secrets/database_readonly_password}
+  redis_addr:
+    file: ${W2CPAY_REDIS_ADDR_FILE:-./deploy/secrets/redis_addr}
+  redis_password:
+    file: ${W2CPAY_REDIS_PASSWORD_FILE:-./deploy/secrets/redis_password}
+  jwt_signing_key:
+    file: ${W2CPAY_JWT_SIGNING_KEY_FILE:-./deploy/secrets/jwt_signing_key}
+  auth_rate_limit_key:
+    file: ${W2CPAY_AUTH_RATE_LIMIT_KEY_FILE:-./deploy/secrets/auth_rate_limit_key}
+  config_encryption_key:
+    file: ${W2CPAY_CONFIG_ENCRYPTION_KEY_FILE:-./deploy/secrets/config_encryption_key}
+  api_key_kek_keyring:
+    file: ${W2CPAY_API_KEY_KEK_KEYRING_FILE:-./deploy/secrets/api_key_kek_keyring}
+  admin_password:
+    file: ${W2CPAY_ADMIN_PASSWORD_FILE:-./deploy/secrets/admin_password}

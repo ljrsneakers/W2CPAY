@@ -1,0 +1,22 @@
+# Local test-only migration image. Each run uses an owned tag and removes it in
+# finally; BuildKit's content-addressed cache avoids recompiling unchanged code.
+ARG GO_BUILD_IMAGE=golang:1.26.5-alpine3.24
+FROM ${GO_BUILD_IMAGE} AS build
+
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download && go mod verify
+COPY cmd/migrate ./cmd/migrate
+COPY internal ./internal
+COPY pkg ./pkg
+RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build \
+      -trimpath -ldflags="-s -w" -o /out/migrate ./cmd/migrate
+
+FROM scratch
+COPY --from=build /out/migrate /app/migrate
+COPY migrations /app/migrations
+USER 65532:65532
+ENTRYPOINT ["/app/migrate"]

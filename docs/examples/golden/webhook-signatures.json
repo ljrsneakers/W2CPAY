@@ -1,0 +1,21 @@
+{
+  "algorithm": "HMAC-SHA256",
+  "encoding": "lowercase hex prefixed with v1=",
+  "secret_encoding": "canonical unpadded base64url of exactly 32 raw bytes",
+  "secret_base64url": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY",
+  "secret_raw_hex": "3031323334353637383961626364656630313233343536373839616263646566",
+  "timestamp": "1785232800",
+  "event_id": "evt_00000000000000000000000000000001",
+  "delivery_id": "whd_00000000000000000000000000000001",
+  "raw_body_utf8": "{\"id\":\"evt_00000000000000000000000000000001\",\"type\":\"payment.paid\",\"created_at\":\"2026-07-28T15:20:00.000000Z\",\"data\":{\"invoice_no\":\"inv_01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"invoice_version\":4,\"order_id\":\"ORDER-GOLDEN-1001\",\"status\":\"PAID\",\"funding_outcome\":\"EXACT\",\"amount\":\"130.0007\"}}",
+  "signed_payload_utf8": "1785232800.{\"id\":\"evt_00000000000000000000000000000001\",\"type\":\"payment.paid\",\"created_at\":\"2026-07-28T15:20:00.000000Z\",\"data\":{\"invoice_no\":\"inv_01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"invoice_version\":4,\"order_id\":\"ORDER-GOLDEN-1001\",\"status\":\"PAID\",\"funding_outcome\":\"EXACT\",\"amount\":\"130.0007\"}}",
+  "signature": "v1=c4350acd195225baaf48f7183d3fece2c01e66a4f541de7956a2734276ac9162",
+  "headers": {
+    "X-W2CPay-Event": "payment.paid",
+    "X-W2CPay-Delivery": "whd_00000000000000000000000000000001",
+    "X-W2CPay-Timestamp": "1785232800",
+    "X-W2CPay-Signature": "v1=c4350acd195225baaf48f7183d3fece2c01e66a4f541de7956a2734276ac9162",
+    "X-W2CPay-Webhook-Version": "2026-07-28",
+    "X-W2CPay-Secret-Version": "3"
+  }
+}

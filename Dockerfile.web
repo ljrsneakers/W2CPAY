@@ -1,0 +1,16 @@
+ARG NGINX_UNPRIVILEGED_IMAGE=nginxinc/nginx-unprivileged:1.30.4-alpine3.24
+FROM ${NGINX_UNPRIVILEGED_IMAGE}
+
+USER root
+RUN apk add --no-cache wget
+
+ARG WEB_APP=admin
+COPY --chown=101:101 deploy/web/default.conf /etc/nginx/conf.d/default.conf
+COPY --chown=101:101 web/${WEB_APP}/ /usr/share/nginx/html/
+RUN if [ "$WEB_APP" = "checkout" ]; then \
+      rm -rf /usr/share/nginx/html/src /usr/share/nginx/html/test \
+        /usr/share/nginx/html/package.json /usr/share/nginx/html/package-lock.json; \
+    fi
+
+USER 101:101
+EXPOSE 8080

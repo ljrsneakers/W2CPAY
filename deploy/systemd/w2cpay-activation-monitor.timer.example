@@ -1,0 +1,14 @@
+[Unit]
+Description=Check W2C Pay discovery activation every five minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Persistent=true
+Unit=w2cpay-activation-monitor.service
+
+[Install]
+WantedBy=timers.target
+
+# Example only. Copying these files does not enable the timer.

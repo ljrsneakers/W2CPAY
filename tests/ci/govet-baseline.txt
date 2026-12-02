@@ -1,0 +1,21 @@
+# go vet baseline for W2CPay CI (tests/ci/run.sh job "build", via tests/ci/govet-check.sh).
+#
+# Each non-comment, non-blank line is a normalized `go vet ./...` finding that
+# already existed when whole-repo vet was first switched on. CI fails only on
+# findings NOT listed here, so this pre-existing debt does not block the
+# pipeline while any NEW vet regression is caught immediately.
+#
+# Normalization (MUST match tests/ci/govet-check.sh exactly):
+#   - the "<file>.go:<line>:<col>:" position becomes ":LINE:COL:"
+#   - any "line <N>" reference inside the message becomes "line N"
+# so the baseline survives line-number drift but still pins file + diagnostic.
+#
+# The four signatures below cover five raw findings (the two schema56 lock-copy
+# reports on adjacent lines collapse to one normalized signature). All are in
+# TEST files of money-path / schema-successor packages that are out of scope to
+# edit in the observability+CI work item; they are recorded here, not fixed.
+# See the session report for the full write-up and ownership.
+internal/finalityanchorwitnessdispatchfencev2/engine_test.go:LINE:COL: assignment copies lock value to tamperedState: github.com/w2cpay/w2c-crypto-pay/internal/finalityanchorwitnessdispatchfencev2.armedDispatchPermitStateV2 contains sync/atomic.Uint32 contains sync/atomic.noCopy
+internal/finalityanchorwitnessdispatchv2/wire_integration_test.go:LINE:COL: the cancelCaller function is not used on all paths (possible context leak)
+internal/finalityanchorwitnessdispatchv2/wire_integration_test.go:LINE:COL: this return statement may be reached without using the cancelCaller var defined on line N
+internal/platform/migration/schema56_postgres_role_acl_fence_postgres_candidate_test.go:LINE:COL: assignment copies lock value to base: github.com/w2cpay/w2c-crypto-pay/internal/platform/migration.schema56ProtectedPostgresControlSessionCapability contains sync.Once contains sync.noCopy

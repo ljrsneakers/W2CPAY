@@ -1,0 +1,1 @@
+postgres://w2cpay_discovery_b_login:b-only@postgres/w2cpay?sslmode=require

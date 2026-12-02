@@ -1,0 +1,54 @@
+# W2CPAY Prometheus 录制规则(recording rules)
+# =============================================================================
+# 消费本仓 internal/metrics 导出的指标(w2cpay_http_* / w2cpay_pgxpool_* /
+# 运行时 gauge)。预计算昂贵的分位数与比率,供告警与仪表盘复用。
+#
+# 状态:草案。指标名与本仓 exposition 逐字对应;阈值不在录制规则内(见 alerts)。
+# 校验:tests/ci/promtool-check.sh(promtool check rules)。
+# 完整设计与边界说明见本目录 README.md。
+# =============================================================================
+groups:
+  - name: w2cpay-api-recording
+    interval: 30s
+    rules:
+      # 直方图分位须先 rate(bucket) 再 sum by(route,le) 再 histogram_quantile。
+      - record: job:w2cpay_http_request_duration_seconds:p50
+        expr: histogram_quantile(0.50, sum by (route, le) (rate(w2cpay_http_request_duration_seconds_bucket[5m])))
+      - record: job:w2cpay_http_request_duration_seconds:p95
+        expr: histogram_quantile(0.95, sum by (route, le) (rate(w2cpay_http_request_duration_seconds_bucket[5m])))
+      - record: job:w2cpay_http_request_duration_seconds:p99
+        expr: histogram_quantile(0.99, sum by (route, le) (rate(w2cpay_http_request_duration_seconds_bucket[5m])))
+      - record: job:w2cpay_http_requests:rate5m
+        expr: sum by (route) (rate(w2cpay_http_requests_total[5m]))
+      - record: job:w2cpay_http_requests_5xx:ratio5m
+        expr: |
+          sum by (route) (rate(w2cpay_http_requests_total{status=~"5.."}[5m]))
+            /
+          clamp_min(sum by (route) (rate(w2cpay_http_requests_total[5m])), 1e-9)
+      - record: job:w2cpay_pgxpool_saturation:ratio
+        expr: |
+          w2cpay_pgxpool_acquired_connections
+            /
+          clamp_min(w2cpay_pgxpool_max_connections, 1)
+      - record: job:w2cpay_pgxpool_empty_acquire:rate5m
+        expr: rate(w2cpay_pgxpool_empty_acquire_count_total[5m])
+      # 与 5xx 对称供仪表盘区分客户端/服务端错误;刻意不配套告警(4xx 多为调用方
+      # 问题、按 route 波动大,首日告警易风暴),先只录制供观察,待基线由 owner
+      # 决定是否加阈值。
+      - record: job:w2cpay_http_requests_4xx:ratio5m
+        expr: |
+          sum by (route) (rate(w2cpay_http_requests_total{status=~"4.."}[5m]))
+            /
+          clamp_min(sum by (route) (rate(w2cpay_http_requests_total[5m])), 1e-9)
+      # 被取消的连接获取(context 取消:超时/客户端断开),与 empty_acquire 互补,
+      # 是延迟/饱和的滞后信号。
+      - record: job:w2cpay_pgxpool_canceled_acquire:rate5m
+        expr: rate(w2cpay_pgxpool_canceled_acquire_count_total[5m])
+      # route 级平均时延 = rate(_sum)/rate(_count),与 p50/p95/p99 分位互补(均值受
+      # 长尾牵引、分位不受,二者并看更易定位问题)。分母 clamp_min 防零除(零流量
+      # route => 分母 1e-9、分子 0 => 结果 0 而非 NaN),与 5xx 比率同守卫。
+      - record: job:w2cpay_http_request_duration_seconds:mean5m
+        expr: |
+          sum by (route) (rate(w2cpay_http_request_duration_seconds_sum[5m]))
+            /
+          clamp_min(sum by (route) (rate(w2cpay_http_request_duration_seconds_count[5m])), 1e-9)

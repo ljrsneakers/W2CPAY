@@ -1,0 +1,1 @@
+postgres://w2cpay_discovery_promoter_login:test-only@postgres:5432/w2cpay?sslmode=disable

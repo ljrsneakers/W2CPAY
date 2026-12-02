@@ -1,0 +1,12 @@
+BEGIN;
+DO $$BEGIN IF EXISTS(SELECT 1 FROM chain.chain_activation_impact_assessments_v1) OR EXISTS(SELECT 1 FROM chain.chain_activation_impact_principals_v1) THEN RAISE EXCEPTION 'migration 45 rollback refused: impact evidence or identity exists';END IF;END$$;
+SET ROLE w2cpay_table_owner;
+DROP TRIGGER contained_paid_outbox_no_truncate ON infra.outbox_events;DROP TRIGGER contained_paid_outbox_fence ON infra.outbox_events;DROP FUNCTION chain.guard_contained_paid_outbox_v1();
+DROP TRIGGER contained_paid_delivery_no_truncate ON webhook.deliveries;DROP TRIGGER contained_paid_delivery_fence ON webhook.deliveries;DROP FUNCTION chain.guard_contained_paid_delivery_v1();
+DROP FUNCTION chain.production_activation_impact_status_v1(uuid);
+DROP FUNCTION chain.approve_revoked_activation_impact_v1(uuid,text,text,bytea,bytea);
+DROP FUNCTION chain.create_revoked_activation_impact_assessment_v1(uuid,bigint,bigint,text,bytea,bytea);
+DROP FUNCTION chain.preview_revoked_activation_impact_v1(uuid,bigint,bigint);
+DROP TABLE chain.chain_activation_impacted_invoices_v1,chain.chain_activation_impacted_transactions_v1,chain.chain_activation_impact_assessments_v1,chain.chain_activation_impact_principals_v1;
+DROP FUNCTION chain.guard_activation_impact_assessment_v1();DROP FUNCTION chain.guard_activation_impact_separation_v1();DROP FUNCTION chain.guard_activation_impact_principal_v1();
+RESET ROLE;COMMIT;

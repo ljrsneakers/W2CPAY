@@ -1,0 +1,1 @@
+{"name":"w2cpay-checkout","private":true,"type":"module","scripts":{"build":"esbuild src/app.js --bundle --minify --platform=browser --target=es2020 --outfile=app.bundle.js","test":"node --test test/*.test.mjs"},"dependencies":{"qrcode":"1.5.4"},"devDependencies":{"esbuild":"0.25.8"}}

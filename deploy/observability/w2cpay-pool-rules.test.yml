@@ -1,0 +1,130 @@
+# W2CPAY pgxpool 录制/告警规则的 promtool 单元测试
+# =============================================================================
+# 被测对象(固定、不改):
+#   - w2cpay-recording.rules.yml : job:w2cpay_pgxpool_saturation:ratio /
+#                                  job:w2cpay_pgxpool_empty_acquire:rate5m
+#   - w2cpay-alerts.rules.yml    : W2cpayPgxpoolNearExhaustion /
+#                                  W2cpayPgxpoolEmptyAcquire
+# rule_files 相对本测试文件所在目录解析。
+# 运行:
+#   MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' docker run --rm \
+#     --entrypoint promtool \
+#     -v "$(cygpath -am /c/Users/77986/Desktop/W2CPAY):/src" \
+#     prom/prometheus:v2.54.1 test rules \
+#     /src/deploy/observability/w2cpay-pool-rules.test.yml
+# =============================================================================
+rule_files:
+  - w2cpay-recording.rules.yml
+  - w2cpay-alerts.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ---- 1) 每池饱和度 = acquired / max(按 pool 标签逐元素匹配) --------------
+  # 两个向量必须带同一 pool 标签,除法才能逐池匹配;取 2 友好分数验证精确值。
+  - interval: 1m
+    input_series:
+      - series: 'w2cpay_pgxpool_acquired_connections{pool="main"}'
+        values: '45x10'
+      - series: 'w2cpay_pgxpool_max_connections{pool="main"}'
+        values: '50x10'
+      - series: 'w2cpay_pgxpool_acquired_connections{pool="auth"}'
+        values: '5x10'
+      - series: 'w2cpay_pgxpool_max_connections{pool="auth"}'
+        values: '100x10'
+      - series: 'w2cpay_pgxpool_acquired_connections{pool="readonly"}'
+        values: '30x10'
+      - series: 'w2cpay_pgxpool_max_connections{pool="readonly"}'
+        values: '40x10'
+    promql_expr_test:
+      - expr: job:w2cpay_pgxpool_saturation:ratio
+        eval_time: 5m
+        exp_samples:
+          - labels: 'job:w2cpay_pgxpool_saturation:ratio{pool="main"}'
+            value: 0.9    # 45/50
+          - labels: 'job:w2cpay_pgxpool_saturation:ratio{pool="auth"}'
+            value: 0.05   # 5/100
+          - labels: 'job:w2cpay_pgxpool_saturation:ratio{pool="readonly"}'
+            value: 0.75   # 30/40
+
+  # ---- 2) clamp_min(max,1) 防除零守卫:max=0 时 ratio == acquired ----------
+  - interval: 1m
+    input_series:
+      - series: 'w2cpay_pgxpool_acquired_connections{pool="main"}'
+        values: '7x10'
+      - series: 'w2cpay_pgxpool_max_connections{pool="main"}'
+        values: '0x10'
+    promql_expr_test:
+      - expr: job:w2cpay_pgxpool_saturation:ratio
+        eval_time: 5m
+        exp_samples:
+          # 7 / clamp_min(0,1) = 7/1 = 7 (无 NaN/无除零)
+          - labels: 'job:w2cpay_pgxpool_saturation:ratio{pool="main"}'
+            value: 7
+
+  # ---- 3) 每池空池等待获取速率 = rate(..._total[5m]) -----------------------
+  # main 单调 +60/min => 1/s;auth 平坦 => 0。给足 5m 窗口内的样本点。
+  - interval: 1m
+    input_series:
+      - series: 'w2cpay_pgxpool_empty_acquire_count_total{pool="main"}'
+        values: '0+60x10'
+      - series: 'w2cpay_pgxpool_empty_acquire_count_total{pool="auth"}'
+        values: '100x10'
+    promql_expr_test:
+      - expr: job:w2cpay_pgxpool_empty_acquire:rate5m
+        eval_time: 10m
+        exp_samples:
+          - labels: 'job:w2cpay_pgxpool_empty_acquire:rate5m{pool="main"}'
+            value: 1   # 300 增量 / 300s = 1
+          - labels: 'job:w2cpay_pgxpool_empty_acquire:rate5m{pool="auth"}'
+            value: 0
+
+  # ---- 4) 告警 W2cpayPgxpoolNearExhaustion:>0.90 持过 for:5m --------------
+  # main=95/100=0.95 触发;auth=50/100=0.50 静默。
+  - interval: 1m
+    input_series:
+      - series: 'w2cpay_pgxpool_acquired_connections{pool="main"}'
+        values: '95x12'
+      - series: 'w2cpay_pgxpool_max_connections{pool="main"}'
+        values: '100x12'
+      - series: 'w2cpay_pgxpool_acquired_connections{pool="auth"}'
+        values: '50x12'
+      - series: 'w2cpay_pgxpool_max_connections{pool="auth"}'
+        values: '100x12'
+    alert_rule_test:
+      # for:5m 未满 => 仍在 pending,不计入 firing
+      - eval_time: 3m
+        alertname: W2cpayPgxpoolNearExhaustion
+        exp_alerts: []
+      # 超过 for => 仅 main 触发;auth 低于阈值静默(未列出=断言其不触发)
+      - eval_time: 6m
+        alertname: W2cpayPgxpoolNearExhaustion
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              pool: main
+            exp_annotations:
+              summary: "池 main 占用率 95% 接近上限"
+
+  # ---- 5) 告警 W2cpayPgxpoolEmptyAcquire:rate>0 持过 for:5m ---------------
+  # main 单调递增 => rate>0 持续触发;auth 平坦 => rate=0 静默。
+  - interval: 1m
+    input_series:
+      - series: 'w2cpay_pgxpool_empty_acquire_count_total{pool="main"}'
+        values: '0+60x15'
+      - series: 'w2cpay_pgxpool_empty_acquire_count_total{pool="auth"}'
+        values: '100x15'
+    alert_rule_test:
+      # for:5m 未满 => pending,不计入 firing
+      - eval_time: 3m
+        alertname: W2cpayPgxpoolEmptyAcquire
+        exp_alerts: []
+      # 超过 for => 仅 main 触发;auth rate=0 静默
+      - eval_time: 10m
+        alertname: W2cpayPgxpoolEmptyAcquire
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              pool: main
+            exp_annotations:
+              summary: "池 main 出现空池等待获取(饱和领先信号)"

@@ -1,0 +1,87 @@
+name: w2cpay-wc-e2e-${W2CPAY_TEST_RUN_ID:?W2CPAY_TEST_RUN_ID is required}
+
+x-w2cpay-test-labels: &w2cpay-test-labels
+  w2cpay.test: "true"
+  w2cpay.test.run: ${W2CPAY_TEST_RUN_ID:?W2CPAY_TEST_RUN_ID is required}
+  w2cpay.test.created-at: ${W2CPAY_TEST_CREATED_AT_UNIX:?W2CPAY_TEST_CREATED_AT_UNIX is required}
+
+services:
+  mariadb:
+    image: mariadb:11.4.5
+    labels: *w2cpay-test-labels
+    environment:
+      MARIADB_DATABASE: wordpress
+      MARIADB_USER: wordpress
+      MARIADB_PASSWORD: fixture-only-password
+      MARIADB_ROOT_PASSWORD: fixture-only-root-password
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks: [fixture]
+    volumes: [db-data:/var/lib/mysql]
+
+  wordpress:
+    image: wordpress:6.8.2-php8.3-apache
+    labels: *w2cpay-test-labels
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    environment:
+      WORDPRESS_DB_HOST: mariadb:3306
+      WORDPRESS_DB_NAME: wordpress
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: fixture-only-password
+      WORDPRESS_CONFIG_EXTRA: |
+        define('DISABLE_WP_CRON', true);
+        define('WP_ENVIRONMENT_TYPE', 'local');
+        define('WP_DEBUG', true);
+    ports:
+      - "127.0.0.1:${W2CPAY_WC_E2E_PORT:?W2CPAY_WC_E2E_PORT is required}:80"
+    healthcheck:
+      test: ["CMD-SHELL", "php -r '$$s=@fsockopen(\"127.0.0.1\",80); exit($$s?0:1);'"]
+      interval: 2s
+      timeout: 3s
+      retries: 45
+    networks: [fixture]
+    volumes:
+      - wp-data:/var/www/html
+      - ../../../integrations/woocommerce/w2c-crypto-pay:/var/www/html/wp-content/plugins/w2c-crypto-pay:ro
+
+  wpcli:
+    image: wordpress:cli-2.12.0-php8.3
+    labels: *w2cpay-test-labels
+    profiles: [tools]
+    user: "33:33"
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      wordpress:
+        condition: service_healthy
+    environment:
+      HOME: /tmp
+      WORDPRESS_DB_HOST: mariadb:3306
+      WORDPRESS_DB_NAME: wordpress
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: fixture-only-password
+      W2CPAY_WC_E2E_URL: http://localhost:${W2CPAY_WC_E2E_PORT:?W2CPAY_WC_E2E_PORT is required}
+      W2CPAY_WC_VERSION: ${W2CPAY_WC_VERSION:-10.0.4}
+    entrypoint: ["/bin/sh"]
+    networks: [fixture]
+    volumes:
+      - wp-data:/var/www/html
+      - ../../../integrations/woocommerce/w2c-crypto-pay:/var/www/html/wp-content/plugins/w2c-crypto-pay:ro
+      - ./:/fixture:ro
+    working_dir: /var/www/html
+
+networks:
+  fixture:
+    internal: false
+    labels: *w2cpay-test-labels
+
+volumes:
+  db-data:
+    labels: *w2cpay-test-labels
+  wp-data:
+    labels: *w2cpay-test-labels

@@ -1,0 +1,190 @@
+# W2CPay CI — 回归门禁 / regression guard
+#
+# 与 tests/ci/run.sh 的四层一一对应,但在 GitHub 托管 ubuntu runner 上以原生
+# Go / make / docker 执行(无需本地的一次性 golang 容器)。
+#
+# 状态说明(诚实标注):
+#   build / unit   —— 已在本地 golang:1.26.5 容器实证全绿(见会话报告)。
+#   validate       —— 权威的完整 make validate 在此运行;当前【预期为红】。变量重命名
+#                     漂移(previous_image → approved_image)已修复(006:214 / 007:172),
+#                     回滚安全顺序不变量(先探测 Matcher 再改镜像标签)恢复求值。剩余红因
+#                     已变为资金运行时【拓扑漂移】:006 断言 matcher 在默认部署,而 compose
+#                     已将其移入 profiles:[legacy-schema54](opt-in);007 的 11 项 reconciler
+#                     环境白名单不含新增的 W2CPAY_PAYMENT_RUNTIME_SCHEMA_VERSION(schema 钉=54)。
+#                     二者是 schema54 切换 / 两条发布路径的 compose 体现 —— 属 release-owner
+#                     拓扑决策,不由 CI 单方改写门禁期望。此 job 如实暴露该回归。
+#   pg (integration)—真集成门(已消除历史假覆盖),三道 non-skip 门:
+#                     tests/ci/pg-migration-runner.sh —— 自管 3 个一次性 postgres:16 集群,把
+#                       migration 包三道 up-to-54 Runner 测试真跑起并【断言 RAN+PASS】。
+#                     tests/ci/floor-operator-integration.sh —— 仓内构建 cmd/finality-trust-floor-
+#                       operator 后跑 candidate↔operator mTLS 集成并【断言 RAN+PASS】(原永久 t.Skip)。
+#                     tests/ci/pg-live-catalog-audit.sh —— 自管 1 个一次性 postgres:16 集群,bootstrap
+#                       →迁移 1..54→10 运行时 LOGIN 后,跑 v54-live-catalog-audit.sql 的 13 条【版本无
+#                       关、按 catalog 形状判定】不变量(A1-4/B1-5/C1-4),断言 exit 0 + GATE COMPLETE。
+#                       补 min(schema_version) 达标即失活的迁移内 sweep 在 v54 上无 always-run 守卫的残留。
+#                     均已本地 Docker 端到端实证全绿(含"缺 DSN/operator → SKIP → 门 exit4"破坏性
+#                     验证)。不再 continue-on-error。范围外(release-owner 拓扑决策,保持 surfaced-
+#                     not-run):assemblyv2 的 35 个 *_DSN 用例 / migration 的 schema56 用例需候选
+#                     55/56/57(runtime_bindings 表 + workflow-authority 角色)= 发布路径 B / schema54 切换。
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: "1.26.5"
+
+jobs:
+  build:
+    name: build + vet (whole repo)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: go build ./... (整仓编译,硬门)
+        run: go build ./...
+      - name: go vet ./... vs baseline (仅新增即红)
+        run: bash tests/ci/govet-check.sh
+
+  unit:
+    name: unit tests (no-PG)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: go test (整仓,仅排除 1 个需 PG 的集成包)
+        # 注:internal/finalityanchorwitnessconsumptionassemblyv2 无 PG = SKIP35/PASS578/FAIL0
+        #     (约 129s),纳入 unit(红队线② F2)。cmd/finality-anchor-recovery-candidate 无 PG
+        #     = PASS14/SKIP1/FAIL0(约 37s,Linux 文件式+mTLS,不需 DB),已纳回 unit(2026-09-06,
+        #     此前"暂保留排除"属过度保守 = 14 个真测从不在 CI 跑的假覆盖)。仅 internal/platform/
+        #     migration 仍排除(schema56 用例无 PG FAIL);其 up-to-54 Runner 测试由 pg job 真跑。
+        run: |
+          set -euo pipefail
+          pkgs="$(go list ./... | grep -vE 'internal/platform/migration$')"
+          echo "testing $(printf '%s\n' "$pkgs" | grep -c .) packages (1 PG package excluded)"
+          go test $pkgs -count=1 -timeout=600s
+
+  validate:
+    name: validate (compose + shell + deploy gates)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # make validate 需要 python3(部署门禁 006 等);ubuntu-latest 已自带。
+      - name: make validate
+        run: make validate
+        env:
+          W2CPAY_TEST_PYTHON: python3
+
+  rules:
+    # 独立 job:校验 deploy/observability 的 Prometheus 规则(指标名/PromQL/模板注解)。
+    # 刻意与漂移中的 make validate 解耦,单独暴露规则错误,互不阻塞。
+    name: observability rules (promtool)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: promtool check rules
+        run: bash tests/ci/promtool-check.sh
+      - name: observability structural lint
+        run: bash tests/ci/observability-lint.sh
+      - name: amtool check-config (alertmanager)
+        run: bash tests/ci/amtool-check.sh
+      - name: promtool check config (prometheus.yml)
+        run: bash tests/ci/prom-config-check.sh
+      - name: alerting consistency lint (alerts + alertmanager + RUNBOOK)
+        run: bash tests/ci/alerting-consistency-lint.sh
+      - name: alert metadata completeness lint (every alert has severity + for + summary)
+        run: bash tests/ci/alert-metadata-completeness-lint.sh
+      - name: amtool routes test (per-alert dispatch)
+        run: bash tests/ci/amtool-routes-test.sh
+      - name: alertmanager dead-receiver lint (every defined receiver is referenced by some route)
+        run: bash tests/ci/alertmanager-dead-receiver-lint.sh
+      - name: recording-rule integrity lint (no dead rule / no dangling alert dep)
+        run: bash tests/ci/recording-rule-integrity-lint.sh
+      - name: metric source-of-truth lint (every referenced base metric is emitted by internal/metrics/metrics.go)
+        run: bash tests/ci/metric-source-of-truth-lint.sh
+      - name: rule/alert test-coverage lint (every rule & alert has a unit test)
+        run: bash tests/ci/rule-test-coverage-lint.sh
+      - name: RUNBOOK reference lint (no dangling RUNBOOK->record reference)
+        run: bash tests/ci/runbook-reference-lint.sh
+      - name: observability orphan-rulefile lint (every deploy/observability rules file is referenced by prometheus.yml rule_files)
+        run: bash tests/ci/observability-orphan-rulefile-lint.sh
+      - name: CI wiring lint (every gate wired into both run.sh and ci.yml)
+        run: bash tests/ci/ci-wiring-lint.sh
+      - name: CI consistency lint (Go toolchain + unit PG-exclude agree across run.sh/ci.yml/go.mod)
+        run: bash tests/ci/ci-consistency-lint.sh
+      - name: CI workflow-hardening lint (ci.yml least-privilege permissions + pinned actions)
+        run: bash tests/ci/ci-workflow-hardening-lint.sh
+      - name: nginx /metrics isolation lint (internal-only endpoint not reverse-proxied)
+        run: bash tests/ci/nginx-metrics-isolation-lint.sh
+      - name: compose /metrics isolation lint (api publishes no host port; nginx is the sole publisher)
+        run: bash tests/ci/compose-metrics-isolation-lint.sh
+      - name: compose deployment-hardening lint (internal networks; x-app-security anchor; funding-runtime + base-migrator schema pin)
+        run: bash tests/ci/compose-hardening-lint.sh
+      - name: compose orchestration lint (depends_on condition-form; no container-escape keys)
+        run: bash tests/ci/compose-orchestration-lint.sh
+      - name: compose secret-hygiene lint (no inline plaintext secret; sensitive env is _FILE-path or var-injected)
+        run: bash tests/ci/compose-secret-hygiene-lint.sh
+      - name: compose healthcheck-dependency lint (every service_healthy target defines a healthcheck)
+        run: bash tests/ci/compose-healthcheck-dependency-lint.sh
+      - name: compose build-path existence lint (every build context/dockerfile + env_file reference resolves on disk)
+        run: bash tests/ci/compose-build-path-existence-lint.sh
+      - name: compose reference-closure lint (every service secret/network/named-volume ref resolves to a top-level definition)
+        run: bash tests/ci/compose-reference-closure-lint.sh
+      - name: compose depends_on graph lint (every depends_on target is a defined service; graph is a DAG)
+        run: bash tests/ci/compose-depends-on-graph-lint.sh
+      - name: compose volume bind-source existence lint (every whitelisted-config volume bind source exists at repo root)
+        run: bash tests/ci/compose-volume-bind-source-existence-lint.sh
+      - name: nginx edge-hardening lint (proxy_pass/upstream whitelist; TLS floor; security headers; sensitive rate-limit)
+        run: bash tests/ci/nginx-edge-hardening-lint.sh
+      - name: nginx edge-resilience lint (merge_slashes; server_tokens; ssl_session_tickets; limit_conn; slow-attack timeouts)
+        run: bash tests/ci/nginx-edge-resilience-lint.sh
+      - name: nginx-compose upstream-consistency lint (every nginx upstream backend host is a real compose service)
+        run: bash tests/ci/nginx-compose-upstream-consistency-lint.sh
+      - name: nginx limit-zone closure lint (every limit_req/limit_conn zone reference resolves to a definition)
+        run: bash tests/ci/nginx-limit-zone-closure-lint.sh
+      - name: dockerfile image-layer hardening lint (baked release-compat schema-54 manifest; non-root USER; pinned base images)
+        run: bash tests/ci/dockerfile-hardening-lint.sh
+      - name: dockerfile FLEET hardening lint (edge/sidecar production images — non-root USER; pinned base images)
+        run: bash tests/ci/dockerfile-fleet-hardening-lint.sh
+      - name: dockerfile COPY-source existence lint (every statically-resolvable local COPY/ADD source exists at repo root)
+        run: bash tests/ci/dockerfile-copy-source-existence-lint.sh
+      - name: deploy-script hygiene lint (deploy shell scripts — shebang whitelist; no CRLF; parses; nounset on non-lib)
+        run: bash tests/ci/deploy-script-hygiene-lint.sh
+      - name: migration-sequence integrity lint (contiguous numbering; each number exactly 1 up + 1 down; strict naming)
+        run: bash tests/ci/migration-sequence-integrity-lint.sh
+      - name: dockerfile multi-stage --from closure lint (every COPY/ADD --from=stage resolves to a same-file FROM..AS stage)
+        run: bash tests/ci/dockerfile-stage-closure-lint.sh
+      - name: compose healthcheck-var closure lint (every no-default W2CPAY container-env ref in a healthcheck/command is provided by its service env)
+        run: bash tests/ci/compose-healthcheck-var-closure-lint.sh
+      - name: gate rc-propagation lint (every rc-accumulator gate ends with exit rc; callee-side of gate-teeth)
+        run: bash tests/ci/gate-rc-propagation-lint.sh
+      - name: CI gate-teeth lint (every wired gate's failure actually fails its lane)
+        run: bash tests/ci/ci-gate-teeth-lint.sh
+      - name: gate self-check lint (every tests/ci/*.sh guard is well-formed & strict-mode)
+        run: bash tests/ci/gate-selfcheck-lint.sh
+
+  pg:
+    # 真 PG 集成门(已消除历史"假覆盖"):migration 包三道 up-to-54 Runner 测试真跑 + 断言
+    # RAN+PASS。脚本自管 3 个一次性 postgres:16 集群(角色是集群全局对象,共用集群会因跨库
+    # 残留依赖 P0001 冲突,故每测试各需独立空集群),并用单个 golang:1.26.5 容器一次跑全部三
+    # 测试(每测试各连自己的集群)。ubuntu-latest 自带 docker;无需 services/setup-go。
+    # 不再 continue-on-error —— 它现在是真门:测试若 SKIP/ABSENT/FAIL 则本 job 变红。
+    name: integration (migration Runner up-to-54 + floor-operator + v54 catalog audit, real)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: migration Runner up-to-54 (3 isolated postgres clusters, non-skip gate)
+        run: bash tests/ci/pg-migration-runner.sh
+      - name: floor-operator↔candidate integration (build repo operator, non-skip gate)
+        run: bash tests/ci/floor-operator-integration.sh
+      - name: v54 live-catalog audit (bootstrap→migrate 1..54→10 logins, 13 version-independent invariants)
+        run: bash tests/ci/pg-live-catalog-audit.sh

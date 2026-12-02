@@ -1,0 +1,634 @@
+openapi: 3.1.0
+info:
+  title: W2C Crypto Pay - Store API
+  version: 0.34.0
+  description: |
+    Store-facing Payment Intent creation contract.
+
+    `pricing` is the order denomination and can reference any enabled FIAT or
+    CRYPTO currency with a valid quote path. `payment_method` is the on-chain
+    settlement rail; v1 supports TRON mainnet USDT-TRC20 only.
+
+    Every amount and rate is a JSON string. Clients must sign the exact raw
+    request body and must not serialize monetary values as JSON numbers.
+
+    All five authentication headers must occur exactly once. Authentication
+    commits the Nonce before the business transactions. Tx-A and Tx-B each
+    revalidate the authenticated API Key, Merchant, and Store identity,
+    version, and status; business failure does not make a Nonce reusable.
+
+    Non-identity pricing requires pre-provisioned trusted rate observations,
+    an enabled rate-pair policy, and an eligible Store wallet. A fresh
+    deployment does not fabricate market prices.
+servers:
+  - url: https://api-pay.example.com
+paths:
+  /api/v1/fulfillment-acks:
+    post:
+      operationId: acknowledgeWebhookFulfillment
+      summary: Acknowledge durable processing of a Webhook delivery
+      description: |
+        Confirms only that the Store receiver accepted and idempotently
+        processed the bound delivery. It is not evidence that goods were
+        shipped. `REJECTED` places the fulfillment hold in MANUAL_REVIEW;
+        only ACCEPTED or DUPLICATE can acknowledge the hold. Requires the
+        `fulfillment.ack` API Key permission and the same HMAC, nonce,
+        timestamp, IP and Idempotency-Key boundary as Payment Intent creation.
+      security:
+        - apiKey: []
+          timestamp: []
+          nonce: []
+          signature: []
+          idempotencyKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FulfillmentAckRequest"
+      responses:
+        "201":
+          description: Acknowledgement evidence created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FulfillmentAckResponse"
+        "200":
+          description: Immutable acknowledgement result replayed
+          headers:
+            X-W2CPay-Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FulfillmentAckResponse"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          description: HMAC authentication failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Bound delivery or invoice was not found for this Store
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Binding, version, or idempotency conflict
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: A dependency is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/payment-intents:
+    post:
+      operationId: createPaymentIntent
+      summary: Create or replay a Payment Intent
+      description: |
+        A completed request is replayed without requesting a new quote,
+        assigning a new amount, or minting a new checkout token. The same
+        Store and Idempotency-Key with a different canonical request returns
+        `409 IDEMPOTENCY_CONFLICT`.
+
+        `order_id` is also unique within a Store. A different
+        Idempotency-Key with the same canonical Store/order request may replay
+        the immutable winner; conflicting order data returns
+        `409 EXTERNAL_ORDER_CONFLICT`.
+
+        This operation requires `payment_intent.create`. After a lost response
+        or retryable failure, retain the same Idempotency-Key and business
+        body, but use a fresh Timestamp, Nonce, and signature.
+      security:
+        - apiKey: []
+          timestamp: []
+          nonce: []
+          signature: []
+          idempotencyKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePaymentIntentRequest"
+            examples:
+              fiatPricing:
+                summary: USD-priced order, settled in USDT
+                value:
+                  order_id: W2C-20260728-10001
+                  pricing:
+                    currency: USD
+                    amount: "129.99"
+                  payment_method:
+                    network: TRON
+                    asset: USDT
+                  description: Order W2C-20260728-10001
+                  return_url: https://shop.example.com/order/success
+                  expires_in: 900
+                  metadata:
+                    customer_id: "10028"
+              cryptoPricing:
+                summary: BTC-priced order, settled in USDT
+                value:
+                  order_id: BTC-ORDER-10001
+                  pricing:
+                    currency: BTC
+                    amount: "0.00125"
+                  payment_method:
+                    network: TRON
+                    asset: USDT
+                  expires_in: 900
+                  metadata: {}
+      responses:
+        "201":
+          description: Payment Intent created
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreatePaymentIntentResponse"
+        "200":
+          description: Immutable idempotent result replayed
+          headers:
+            X-W2CPay-Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
+            X-Request-ID:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreatePaymentIntentResponse"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          description: HMAC authentication failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Permission denied or Store is not eligible
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Idempotency, order identity, or in-progress conflict
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Request body is too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Currency, payment method, return URL, or endpoint is not allowed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Quote, receiving capacity, or a dependency is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+components:
+  securitySchemes:
+    apiKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: |
+        Public Store API Key identifier:
+        `w2c_pk_live_` followed by exactly 32 lower-case Base32 characters
+        from `a-z2-7`. This header must occur exactly once.
+    timestamp:
+      type: apiKey
+      in: header
+      name: X-Timestamp
+      description: |
+        Canonical positive Unix timestamp in seconds with no leading zero.
+        PostgreSQL accepts it only within plus or minus 300 seconds of
+        database time. This header must occur exactly once.
+    nonce:
+      type: apiKey
+      in: header
+      name: X-Nonce
+      description: |
+        Exactly 32 random bytes encoded as canonical unpadded Base64URL
+        (43 characters). It is consumed by PostgreSQL after valid HMAC
+        verification and remains consumed if later business work fails.
+        This header must occur exactly once.
+    signature:
+      type: apiKey
+      in: header
+      name: X-Signature
+      description: |
+        This header must occur exactly once and must be `v1=` followed by
+        exactly 64 lower-case hexadecimal characters. The signature is
+        HMAC-SHA256(API_SECRET, SIGNING_STRING), where SIGNING_STRING is:
+
+        `METHOD + "\n" + RAW_REQUEST_TARGET + "\n" + TIMESTAMP + "\n" +
+        NONCE + "\n" + LOWERCASE_HEX_SHA256(RAW_BODY)`.
+
+        `METHOD` is upper-case. `RAW_REQUEST_TARGET` is the exact origin-form
+        target received by the application; this route permits no query.
+        Do not re-marshal JSON or normalize path encoding before signing.
+    idempotencyKey:
+      type: apiKey
+      in: header
+      name: Idempotency-Key
+      description: |
+        Store-scoped opaque carrier containing 16 to 128 visible ASCII
+        characters (`0x21` through `0x7e`) except comma. It must occur exactly
+        once. Keep it stable across retries while using a new Timestamp and
+        Nonce.
+  headers:
+    IdempotentReplayed:
+      description: Present as `true` only when the immutable creation result was replayed.
+      schema:
+        type: string
+        enum: ["true"]
+    RequestId:
+      description: Correlation identifier generated by the PaymentIntent handler.
+      schema:
+        type: string
+        pattern: "^req_[0-9a-f]{32}$"
+    RetryAfter:
+      description: |
+        Present as `1` only for `409 REQUEST_IN_PROGRESS`; clients should wait
+        at least this many seconds and retry with a fresh Timestamp and Nonce.
+      schema:
+        type: integer
+        const: 1
+  responses:
+    InvalidRequest:
+      description: Strict JSON, header, field, or amount validation failed
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+  schemas:
+    FulfillmentAckRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - invoice_no
+        - delivery_id
+        - event_id
+        - invoice_version
+        - merchant_order_status
+        - processing_result
+      properties:
+        invoice_no:
+          type: string
+        delivery_id:
+          type: string
+        event_id:
+          type: string
+        invoice_version:
+          type: integer
+          minimum: 1
+        merchant_order_status:
+          type: string
+          enum: [PROCESSING, COMPLETED, FAILED, ON_HOLD]
+        processing_result:
+          type: string
+          enum: [ACCEPTED, DUPLICATE, REJECTED]
+    FulfillmentAckData:
+      type: object
+      additionalProperties: false
+      required:
+        - ack_no
+        - invoice_no
+        - delivery_id
+        - event_id
+        - invoice_version
+        - status
+        - merchant_order_status
+        - processing_result
+        - acknowledged_at
+      properties:
+        ack_no:
+          type: string
+        invoice_no:
+          type: string
+        delivery_id:
+          type: string
+        event_id:
+          type: string
+        invoice_version:
+          type: integer
+          minimum: 1
+        status:
+          type: string
+          enum: [ACKNOWLEDGED, MANUAL_REVIEW]
+        merchant_order_status:
+          type: string
+          enum: [PROCESSING, COMPLETED, FAILED, ON_HOLD]
+        processing_result:
+          type: string
+          enum: [ACCEPTED, DUPLICATE, REJECTED]
+        acknowledged_at:
+          type: string
+          format: date-time
+    FulfillmentAckResponse:
+      type: object
+      additionalProperties: false
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+          const: true
+        data:
+          $ref: "#/components/schemas/FulfillmentAckData"
+    DecimalString:
+      type: string
+      pattern: '^(0|[1-9][0-9]{0,19})(\.[0-9]{1,18})?$'
+      examples: ["129.99"]
+    PositiveDecimalString:
+      allOf:
+        - $ref: "#/components/schemas/DecimalString"
+      not:
+        pattern: "^0(?:\\.0+)?$"
+    InputPositiveDecimalString:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[0-9]+(\.[0-9]{1,18})?$'
+      not:
+        pattern: '^0+(?:\.0+)?$'
+      description: |
+        Positive ordinary decimal notation only: no sign, exponent,
+        separator, NaN, or infinity. At most 18 fractional digits and at most
+        20 significant integer digits after removing leading zeroes. The
+        server canonicalizes leading integer zeroes and trailing fractional
+        zeroes before calculating the idempotency fingerprint.
+      examples: ["129.99", "00129.9900"]
+    CurrencyCode:
+      type: string
+      pattern: "^[A-Z0-9]{2,20}$"
+      examples: [USD, BTC, USDT]
+    PricingInput:
+      type: object
+      additionalProperties: false
+      required: [currency, amount]
+      properties:
+        currency:
+          $ref: "#/components/schemas/CurrencyCode"
+        amount:
+          $ref: "#/components/schemas/InputPositiveDecimalString"
+    PaymentMethodInput:
+      type: object
+      additionalProperties: false
+      required: [network, asset]
+      properties:
+        network:
+          type: string
+          const: TRON
+        asset:
+          type: string
+          const: USDT
+    CreatePaymentIntentRequest:
+      type: object
+      additionalProperties: false
+      required: [order_id, pricing, payment_method]
+      properties:
+        order_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: |
+            One to 128 Unicode code points, with no control characters or
+            leading/trailing whitespace. Unique within the authenticated
+            Store.
+        pricing:
+          $ref: "#/components/schemas/PricingInput"
+        payment_method:
+          $ref: "#/components/schemas/PaymentMethodInput"
+        description:
+          type: string
+          maxLength: 500
+          description: |
+            Optional text with no control characters. An explicitly empty
+            string is accepted and normalized as empty.
+        webhook_endpoint_id:
+          type: string
+          pattern: "^whep_[0-9A-HJKMNP-TV-Z]{26}$"
+          description: |
+            Reserved for the Store-owned Webhook Endpoint aggregate. Until that
+            aggregate is deployed, a non-empty value is rejected with
+            `WEBHOOK_ENDPOINT_NOT_ALLOWED`; callback URLs are never accepted.
+        return_url:
+          type: string
+          format: uri
+          pattern: "^https://"
+          maxLength: 2048
+          description: |
+            Must exactly equal the Store's preconfigured success URL. The URL
+            must use HTTPS, a lower-case hostname without a trailing dot, no
+            userinfo or fragment, and a non-empty absolute path beginning with
+            `/`. Omit it when no Store success URL has been provisioned.
+        expires_in:
+          type: integer
+          minimum: 60
+          maximum: 86400
+          description: Omit to use the Store invoice TTL.
+        metadata:
+          type: object
+          additionalProperties: true
+          description: |
+            Canonical JSON object. After canonical encoding it must be at most
+            8192 bytes and have nesting depth below eight. Duplicate object
+            keys, negative numbers, exponent notation, and non-canonical JSON
+            numbers are rejected.
+    PricingResult:
+      type: object
+      additionalProperties: false
+      required: [currency, amount]
+      properties:
+        currency:
+          $ref: "#/components/schemas/CurrencyCode"
+        amount:
+          $ref: "#/components/schemas/PositiveDecimalString"
+    PaymentResult:
+      type: object
+      additionalProperties: false
+      required:
+        - network
+        - standard
+        - asset
+        - contract
+        - address
+        - base_amount
+        - expected_amount
+        - received_amount
+        - confirmed_amount
+      properties:
+        network:
+          const: TRON
+        standard:
+          const: TRC20
+        asset:
+          const: USDT
+        contract:
+          type: string
+          const: TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t
+        address:
+          type: string
+          minLength: 34
+          maxLength: 34
+        base_amount:
+          $ref: "#/components/schemas/PositiveDecimalString"
+        expected_amount:
+          $ref: "#/components/schemas/PositiveDecimalString"
+        received_amount:
+          $ref: "#/components/schemas/DecimalString"
+        confirmed_amount:
+          $ref: "#/components/schemas/DecimalString"
+    QuoteResult:
+      type: object
+      additionalProperties: false
+      required:
+        - rate
+        - rate_direction
+        - source
+        - expires_at
+        - locked_at
+        - amount_locked
+      properties:
+        rate:
+          $ref: "#/components/schemas/PositiveDecimalString"
+        rate_direction:
+          type: string
+          const: pricing_units_per_payment_unit
+        source:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+        locked_at:
+          type: string
+          format: date-time
+        amount_locked:
+          type: boolean
+          const: true
+    PaymentIntentData:
+      type: object
+      additionalProperties: false
+      required:
+        - payment_id
+        - invoice_no
+        - attempt_no
+        - order_id
+        - status
+        - invoice_version
+        - pricing
+        - payment
+        - quote
+        - expires_at
+        - checkout_url
+      properties:
+        payment_id:
+          type: string
+          pattern: "^pi_[0-9A-HJKMNP-TV-Z]{26}$"
+        invoice_no:
+          type: string
+          pattern: "^inv_[0-9A-HJKMNP-TV-Z]{26}$"
+        attempt_no:
+          type: integer
+          const: 1
+        order_id:
+          type: string
+        status:
+          type: string
+          const: PENDING
+        invoice_version:
+          type: integer
+          const: 1
+        pricing:
+          $ref: "#/components/schemas/PricingResult"
+        payment:
+          $ref: "#/components/schemas/PaymentResult"
+        quote:
+          $ref: "#/components/schemas/QuoteResult"
+        expires_at:
+          type: string
+          format: date-time
+        checkout_url:
+          type: string
+          format: uri
+          pattern: "^https://"
+    CreatePaymentIntentResponse:
+      type: object
+      additionalProperties: false
+      required: [success, data, request_id]
+      properties:
+        success:
+          type: boolean
+          const: true
+        data:
+          $ref: "#/components/schemas/PaymentIntentData"
+        request_id:
+          type: string
+          pattern: "^req_[0-9a-f]{32}$"
+    ErrorDetail:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            - INVALID_AUTH_HEADERS
+            - INVALID_AUTH_REQUEST
+            - REQUEST_TOO_LARGE
+            - AUTHENTICATION_FAILED
+            - PERMISSION_DENIED
+            - AUTH_DEPENDENCY_UNAVAILABLE
+            - INVALID_REQUEST
+            - IDEMPOTENCY_CONFLICT
+            - EXTERNAL_ORDER_CONFLICT
+            - REQUEST_IN_PROGRESS
+            - STORE_INELIGIBLE
+            - PRICING_CURRENCY_UNSUPPORTED
+            - PAYMENT_METHOD_UNSUPPORTED
+            - RETURN_URL_NOT_ALLOWED
+            - WEBHOOK_ENDPOINT_NOT_ALLOWED
+            - CAPACITY_UNAVAILABLE
+            - QUOTE_UNAVAILABLE
+            - SERVICE_UNAVAILABLE
+        message:
+          type: string
+    ErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [success, error]
+      properties:
+        success:
+          type: boolean
+          const: false
+        error:
+          $ref: "#/components/schemas/ErrorDetail"
+        request_id:
+          type: string
+          description: |
+            Present after the PaymentIntent handler generated a request ID.
+            Authentication-layer failures can occur before that point.
+          pattern: "^req_[0-9a-f]{32}$"

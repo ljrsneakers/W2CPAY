@@ -1,0 +1,23 @@
+run_id=75b9080b926747a8aa5d65827fb2d477
+compose_project=w2cpay-wc-e2e-75b9080b926747a8aa5d65827fb2d477
+compose_file=C:\Users\77986\Desktop\W2CPAY\tests\e2e\woocommerce\compose.yml
+failed_at=2026-08-03T21:25:53.1914595+00:00
+error=WooCommerce fixture verification failed with Docker exit code 90: Container w2cpay-wc-e2e-75b9080b926747a8aa5d65827fb2d477-mariadb-1 Running 
+ Container w2cpay-wc-e2e-75b9080b926747a8aa5d65827fb2d477-wordpress-1 Running 
+ Container w2cpay-wc-e2e-75b9080b926747a8aa5d65827fb2d477-mariadb-1 Waiting 
+ Container w2cpay-wc-e2e-75b9080b926747a8aa5d65827fb2d477-mariadb-1 Healthy 
+ Container w2cpay-wc-e2e-75b9080b926747a8aa5d65827fb2d477-mariadb-1 Waiting 
+ Container w2cpay-wc-e2e-75b9080b926747a8aa5d65827fb2d477-wordpress-1 Waiting 
+ Container w2cpay-wc-e2e-75b9080b926747a8aa5d65827fb2d477-mariadb-1 Healthy 
+ Container w2cpay-wc-e2e-75b9080b926747a8aa5d65827fb2d477-wordpress-1 Healthy 
+ Container w2cpay-wc-e2e-75b9080b926747a8aa5d65827fb2d477-wpcli-run-00d5aef8af2d Creating 
+ Container w2cpay-wc-e2e-75b9080b926747a8aa5d65827fb2d477-wpcli-run-00d5aef8af2d Created 
+WooCommerce receiver E2E FAIL: JSON response body: <!DOCTYPE html>
+<html lang="en-US">
+<head>
+	<meta charset="UTF-8" />
+	<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name='robots' content='max-image-preview:large' />
+	<style>img:is([sizes="auto" i], [sizes^="auto," i]) { contain-intrinsic-size: 3000px 1500px }</style>
+	<title>W2C Pay WooCommerce E2E</title>
+<link ...
